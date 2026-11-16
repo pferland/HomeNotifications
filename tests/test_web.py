@@ -32,6 +32,7 @@ def web_test_app(tmp_path: Path):
         "network_discovery": FeatureConfig("network_discovery", enabled=True, interval_seconds=300),
         "device_monitor": FeatureConfig("device_monitor", enabled=True, interval_seconds=60),
         "webhooks": FeatureConfig("webhooks", enabled=True, options={"api_key": "homenotify-secret-key"}),
+        "speedtest": FeatureConfig("speedtest", enabled=True, interval_seconds=3600, options={"min_download_mbps": "25.0"}),
     }
     dev1 = DeviceConfig(id="dev1", name="Test Device", ip="192.168.1.100")
     config = AppConfig(
@@ -47,6 +48,7 @@ def web_test_app(tmp_path: Path):
 
     state = StateManager(tmp_path / "state.json")
     state.register_or_update_device(mac="aa:bb:cc:dd:ee:01", ip="192.168.1.100", vendor="Intel")
+    state.add_speedtest_result({"success": True, "download_mbps": 45.2, "upload_mbps": 12.0, "latency_ms": 15.0})
 
     mock_bot = MagicMock()
     mock_bot.send_message = AsyncMock(return_value=True)

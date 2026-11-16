@@ -262,10 +262,10 @@
               </div>
               <div class="card-body">
                 <p class="card-desc">Send immediate test alert or trigger scheduled notification digests.</p>
-                <div class="action-row">
-                  <input type="text" id="tg-test-input" class="input" placeholder="Custom test message..." value="Test message from HomeNotifications Web UI">
-                  <button id="btn-send-test-tg" class="btn btn-secondary">Send Test</button>
-                </div>
+                <form id="tg-test-form" class="action-row" onsubmit="return false;" autocomplete="off">
+                  <input type="text" id="tg-test-input" class="input" placeholder="Custom test message..." value="Test message from HomeNotifications Web UI" autocomplete="off">
+                  <button type="button" id="btn-send-test-tg" class="btn btn-secondary">Send Test</button>
+                </form>
                 <div class="system-hints">
                   <span>💡 Tip: Notifications can be switched between <code>immediate</code> and <code>batched</code> modes in Settings.</span>
                 </div>
@@ -305,7 +305,7 @@
         <section id="panel-devices" class="tab-panel">
           <div class="panel-toolbar">
             <div class="toolbar-search">
-              <input type="text" id="devices-search-input" class="input search-input" placeholder="Search devices by name, IP, or tag...">
+              <input type="text" id="devices-search-input" class="input search-input" placeholder="Search devices by name, IP, or tag..." autocomplete="off">
             </div>
             <div class="toolbar-actions">
               <button id="btn-open-add-device" class="btn btn-primary">+ Add New Device</button>
@@ -339,7 +339,7 @@
         <section id="panel-discovery" class="tab-panel">
           <div class="panel-toolbar">
             <div class="toolbar-search">
-              <input type="text" id="discovery-search-input" class="input search-input" placeholder="Search discovered hosts by IP, MAC, vendor, or hostname...">
+              <input type="text" id="discovery-search-input" class="input search-input" placeholder="Search discovered hosts by IP, MAC, vendor, or hostname..." autocomplete="off">
             </div>
             <div class="toolbar-actions">
               <button id="btn-run-discovery-scan" class="btn btn-primary">
@@ -375,7 +375,7 @@
         <section id="panel-services" class="tab-panel">
           <div class="panel-toolbar">
             <div class="toolbar-search">
-              <input type="text" id="services-search-input" class="input search-input" placeholder="Search services by name, device, type, or port...">
+              <input type="text" id="services-search-input" class="input search-input" placeholder="Search services by name, device, type, or port..." autocomplete="off">
             </div>
             <div class="toolbar-actions">
               <button id="btn-open-add-service" class="btn btn-primary">+ Add Monitored Service & Port</button>
@@ -444,26 +444,28 @@
               </div>
             </div>
             <div class="card-body">
-              <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 16px; margin-bottom: 16px;">
-                <div class="form-group" style="margin-bottom: 0;">
-                  <label for="tg-input-token">Bot Token</label>
-                  <div style="display: flex; gap: 6px;">
-                    <input type="password" id="tg-input-token" class="input" placeholder="e.g. 123456:ABC-DEF..." style="flex: 1;">
-                    <button type="button" id="btn-toggle-token-vis" class="btn btn-secondary btn-sm" title="Show/Hide token">👁️</button>
+              <form id="telegram-settings-form" onsubmit="return false;" autocomplete="off">
+                <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 16px; margin-bottom: 16px;">
+                  <div class="form-group" style="margin-bottom: 0;">
+                    <label for="tg-input-token">Bot Token</label>
+                    <div style="display: flex; gap: 6px;">
+                      <input type="password" id="tg-input-token" class="input" placeholder="e.g. 123456:ABC-DEF..." style="flex: 1;" autocomplete="new-password" data-lpignore="true">
+                      <button type="button" id="btn-toggle-token-vis" class="btn btn-secondary btn-sm" title="Show/Hide token">👁️</button>
+                    </div>
+                  </div>
+                  <div class="form-group" style="margin-bottom: 0;">
+                    <label for="tg-input-chatid">Target Chat ID</label>
+                    <input type="text" id="tg-input-chatid" class="input" placeholder="e.g. 123456789" autocomplete="off">
+                  </div>
+                  <div class="form-group" style="margin-bottom: 0;">
+                    <label for="tg-select-parse-mode">Parse Mode</label>
+                    <select id="tg-select-parse-mode" class="select">
+                      <option value="HTML">HTML (Recommended)</option>
+                      <option value="MARKDOWN">Markdown</option>
+                    </select>
                   </div>
                 </div>
-                <div class="form-group" style="margin-bottom: 0;">
-                  <label for="tg-input-chatid">Target Chat ID</label>
-                  <input type="text" id="tg-input-chatid" class="input" placeholder="e.g. 123456789">
-                </div>
-                <div class="form-group" style="margin-bottom: 0;">
-                  <label for="tg-select-parse-mode">Parse Mode</label>
-                  <select id="tg-select-parse-mode" class="select">
-                    <option value="HTML">HTML (Recommended)</option>
-                    <option value="MARKDOWN">Markdown</option>
-                  </select>
-                </div>
-              </div>
+              </form>
 
               <!-- Master Send Toggle and Pause Snooze Bar -->
               <div style="background: var(--border-subtle); border: 1px solid var(--border-color); border-radius: var(--radius-sm); padding: 14px; display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 14px;">
@@ -512,7 +514,7 @@
               <!-- Toolbar: Search & Quick Functional Category Filters -->
               <div class="features-toolbar">
                 <div class="features-search-bar">
-                  <input type="text" id="features-search-input" class="input search-input" placeholder="🔍 Search features, keywords, or sub-options (e.g. UPS, Ping, Wi-Fi, SSH)...">
+                  <input type="text" id="features-search-input" class="input search-input" placeholder="🔍 Search features, keywords, or sub-options (e.g. UPS, Ping, Wi-Fi, SSH)..." autocomplete="off">
                 </div>
                 <div class="features-filter-chips" id="features-filter-chips">
                   <!-- Generated dynamically: All, Active, Inactive, Category chips -->

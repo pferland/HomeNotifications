@@ -445,7 +445,7 @@ class WebServer:
                     info["headline"] = f"↓ {dl:.1f} Mbps • ↑ {ul:.1f} Mbps"
                     loc = curr_s.get("server", {}).get("location") or curr_s.get("provider", "WAN")
                     info["detail"] = f"Ping: {lat:.0f}ms • {loc}"
-                    min_dl = fcfg.options.get("min_download_mbps", 25.0)
+                    min_dl = fcfg.get_float("min_download_mbps", 25.0)
                     info["status_badge"] = "GOOD" if dl >= min_dl else "DEGRADED"
                     info["current"] = curr_s
                     info["previous"] = prev_s

@@ -957,9 +957,14 @@ document.addEventListener('DOMContentLoaded', () => {
       let quickActionHtml = '';
 
       if (k === 'device_monitor') {
-        const total = (data.devices && data.devices.total) !== undefined ? data.devices.total : allDevices.length;
-        const up = (data.devices && data.devices.up !== undefined) ? data.devices.up : total;
-        const down = (data.devices && data.devices.down !== undefined) ? data.devices.down : 0;
+        const devList = allDevices || [];
+        const total = (data.devices && data.devices.total !== undefined) ? data.devices.total : devList.length;
+        const down = (data.devices && data.devices.down !== undefined)
+          ? data.devices.down
+          : devList.filter(d => (d.status || (d.state && d.state.status)) === 'DOWN').length;
+        const up = (data.devices && data.devices.up !== undefined)
+          ? data.devices.up
+          : (total > 0 ? Math.max(0, total - down) : 0);
         if (!isEnabled) {
           headlineHtml = 'Disabled';
           badgeClass = 'badge-muted';
@@ -1306,6 +1311,7 @@ document.addEventListener('DOMContentLoaded', () => {
       allDevices = data.devices || [];
       renderDevicesTable();
       renderSnapshotTable();
+      renderDashboardFeatureTiles();
       if (formSrvDevice) {
         populateDeviceDropdown(formSrvDevice.value || (allDevices.length ? allDevices[0].id : ''));
       }
@@ -3653,9 +3659,9 @@ document.addEventListener('DOMContentLoaded', () => {
   }
 
   // Send Test Telegram
-  btnSendTestTg.addEventListener('click', async () => {
+  const sendTestTelegram = async () => {
     const input = document.getElementById('tg-test-input');
-    const msg = input.value.trim() || 'Test notification from HomeNotifications Web UI';
+    const msg = (input ? input.value.trim() : '') || 'Test notification from HomeNotifications Web UI';
     try {
       const res = await fetch('/api/notifications/test', {
         method: 'POST',
@@ -3671,7 +3677,18 @@ document.addEventListener('DOMContentLoaded', () => {
     } catch (e) {
       showToast(`Test failed: ${e}`);
     }
-  });
+  };
+
+  if (btnSendTestTg) {
+    btnSendTestTg.addEventListener('click', sendTestTelegram);
+  }
+  const tgTestForm = document.getElementById('tg-test-form');
+  if (tgTestForm) {
+    tgTestForm.addEventListener('submit', (e) => {
+      e.preventDefault();
+      sendTestTelegram();
+    });
+  }
 
   // Flag Dashboard Action Buttons
   const btnToggleFlagTable = document.getElementById('btn-toggle-flag-table');
@@ -4240,6 +4257,14 @@ document.addEventListener('DOMContentLoaded', () => {
         showToast(`Error saving Telegram settings: ${e}`);
       }
     });
+
+    const telegramSettingsForm = document.getElementById('telegram-settings-form');
+    if (telegramSettingsForm) {
+      telegramSettingsForm.addEventListener('submit', (e) => {
+        e.preventDefault();
+        btnSaveTelegram.click();
+      });
+    }
   }
 
   // Toggle token password visibility
