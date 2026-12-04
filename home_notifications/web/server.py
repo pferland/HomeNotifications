@@ -13,7 +13,7 @@ import re
 import time
 import urllib.parse
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 import yaml
 from aiohttp import web
 
@@ -27,6 +27,7 @@ from home_notifications.features.flag_status import FlagStatusFeature
 from home_notifications.features.cisco_snmp import CiscoSNMPFeature
 from home_notifications.features.night_owl import NightOwlFeature
 from home_notifications.features.presence import PresenceFeature
+from home_notifications.features.security_report import REPORT_FILENAME_RE, SecurityReportFeature
 from home_notifications.features.speedtest import SpeedtestFeature
 from home_notifications.features.ssl_cert import SSLCertFeature
 from home_notifications.features.ups_monitor import UPSMonitorFeature
@@ -59,6 +60,8 @@ class WebServer:
         cisco_feature: Optional[CiscoSNMPFeature] = None,
         ups_feature: Optional[UPSMonitorFeature] = None,
         night_owl_feature: Optional[NightOwlFeature] = None,
+        security_report_feature: Optional[SecurityReportFeature] = None,
+        on_features_updated: Optional[Callable[[List[str]], None]] = None,
     ):
         self.config = config
         self.state = state
@@ -74,6 +77,8 @@ class WebServer:
         self.cisco_feature = cisco_feature
         self.ups_feature = ups_feature
         self.night_owl_feature = night_owl_feature
+        self.security_report_feature = security_report_feature
+        self.on_features_updated = on_features_updated
 
         self.auth_manager = AuthManager(self.config.auth)
         self.app = web.Application(middlewares=[self._auth_middleware])
@@ -205,6 +210,10 @@ class WebServer:
         self.app.router.add_post("/api/cisco/check", self.api_check_cisco)
         self.app.router.add_post("/api/ups/check", self.api_check_ups)
         self.app.router.add_post("/api/night_owl/check", self.api_check_night_owl)
+        self.app.router.add_post("/api/security_report/run", self.api_run_security_report)
+        self.app.router.add_get("/api/security_report/history", self.api_get_security_report_history)
+        self.app.router.add_get("/api/security_report/latest", self.api_get_security_report_latest)
+        self.app.router.add_get("/api/security_report/report/{filename}", self.api_get_security_report_file)
 
     # --- Authentication Handlers ---
 
@@ -485,6 +494,26 @@ class WebServer:
                 info["headline"] = "Hardware Sensor"
                 info["detail"] = "I2C ambient light level"
                 info["status_badge"] = "ACTIVE" if fcfg.enabled else "DISABLED"
+            elif fname == "security_report":
+                sec_st = self.state.get_security_report_state()
+                verdict = sec_st.get("status")
+                sched_mode = str(fcfg.options.get("schedule_mode", "daily")).lower()
+                sched_str = f"Daily {fcfg.options.get('schedule_time', '00:05')}" if sched_mode == "daily" else f"Every {fcfg.interval_seconds}s"
+                email_dest = str(fcfg.options.get("email_to", "")).strip()
+                if not fcfg.enabled:
+                    info["headline"] = "Disabled"
+                    info["detail"] = "HTTP(S) & SimpleTessera audit inactive"
+                    info["status_badge"] = "MUTED"
+                elif verdict:
+                    findings_cnt = len(sec_st.get("findings", []))
+                    info["headline"] = f"{verdict} • {sec_st.get('generated_at', '')}"
+                    info["detail"] = f"{sched_str} • {findings_cnt} finding(s)" + (f" • {email_dest}" if email_dest else "")
+                    info["status_badge"] = verdict
+                    info["latest"] = sec_st
+                else:
+                    info["headline"] = "Scheduled"
+                    info["detail"] = f"{sched_str}" + (f" • {email_dest}" if email_dest else "")
+                    info["status_badge"] = "SCHEDULED"
 
             features_summary[fname] = info
 
@@ -1655,6 +1684,11 @@ class WebServer:
                 parser.write(f)
             # Reload
             self.config.features = load_config(self.config.base_dir).features
+            if self.on_features_updated:
+                try:
+                    self.on_features_updated(list(body.keys()))
+                except Exception as cb_err:
+                    logger.warning("Failed rescheduling updated features: %s", cb_err)
             return web.json_response({"success": True, "message": "Features updated"})
         except Exception as e:
             return web.json_response({"success": False, "error": str(e)}, status=500)
@@ -1958,6 +1992,69 @@ class WebServer:
             return web.json_response({"success": True, "result": res})
         except Exception as e:
             return web.json_response({"success": False, "error": str(e)}, status=500)
+
+    async def api_run_security_report(self, request: web.Request) -> web.Response:
+        """Trigger on-demand HTTP(S) & SimpleTessera security intrusion/error report."""
+        if not self.security_report_feature:
+            return web.json_response({"success": False, "error": "Security report feature not initialized"}, status=500)
+        try:
+            body = await request.json()
+        except Exception:
+            body = {}
+        send_email = body.get("send_email") if isinstance(body, dict) else None
+        if send_email is not None:
+            send_email = bool(send_email)
+        try:
+            res = await self.security_report_feature.execute(force_email=send_email, bypass_enabled=True)
+            return web.json_response(res)
+        except Exception as e:
+            logger.error("Failed running security report: %s", e, exc_info=True)
+            return web.json_response({"success": False, "error": str(e)}, status=500)
+
+    async def api_get_security_report_history(self, request: web.Request) -> web.Response:
+        """Return saved security report snapshot history, latest state, and schedule."""
+        fcfg = self.config.get_feature("security_report")
+        hist = self.state.get_security_report_history(limit=30)
+        latest = self.state.get_security_report_state()
+        return web.json_response({
+            "success": True,
+            "latest": latest,
+            "history": list(reversed(hist)),
+            "schedule": {
+                "enabled": fcfg.enabled,
+                "schedule_mode": fcfg.get("schedule_mode", "daily"),
+                "schedule_time": fcfg.get("schedule_time", "00:05"),
+                "interval_seconds": fcfg.interval_seconds,
+                "email_enabled": fcfg.get_bool("email_enabled", True),
+                "email_to": fcfg.get("email_to", ""),
+            },
+        })
+
+    async def api_get_security_report_latest(self, request: web.Request) -> web.Response:
+        """Serve the latest rendered HTML security report."""
+        if not self.security_report_feature:
+            return web.Response(text="Security report feature not initialized", status=500)
+        latest_path = self.security_report_feature.get_report_dir() / "latest.html"
+        if not latest_path.is_file():
+            return web.Response(
+                text="<html><body><h2>No security report generated yet.</h2></body></html>",
+                status=404,
+                content_type="text/html",
+            )
+        return web.FileResponse(latest_path)
+
+    async def api_get_security_report_file(self, request: web.Request) -> web.Response:
+        """Serve a specific archived security report HTML file by validated filename."""
+        if not self.security_report_feature:
+            return web.Response(text="Security report feature not initialized", status=500)
+        filename = request.match_info.get("filename", "")
+        if not REPORT_FILENAME_RE.fullmatch(filename):
+            return web.json_response({"success": False, "error": "Invalid report filename"}, status=400)
+        report_dir = self.security_report_feature.get_report_dir().resolve()
+        target = (report_dir / filename).resolve()
+        if target.parent != report_dir or not target.is_file():
+            return web.json_response({"success": False, "error": "Report not found"}, status=404)
+        return web.FileResponse(target)
 
     async def api_flush_notifications(self, request: web.Request) -> web.Response:
         """Flush batched Telegram notifications."""

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import time
+from typing import Optional
 from aiogram import Router, html
 from aiogram.enums import ParseMode
 from aiogram.filters import Command, CommandStart
@@ -15,6 +16,7 @@ from home_notifications.features.discovery import NetworkDiscoveryFeature
 from home_notifications.features.external_ip import ExternalIPFeature
 from home_notifications.features.flag_status import FlagStatusFeature
 from home_notifications.features.photolevel import PhotolevelFeature
+from home_notifications.features.security_report import SecurityReportFeature
 from home_notifications.notifier import NotificationDispatcher
 from home_notifications.state import StateManager
 
@@ -30,6 +32,7 @@ def create_bot_router(
     photo_feature: PhotolevelFeature,
     discovery_feature: NetworkDiscoveryFeature,
     monitor_feature: DeviceMonitorFeature,
+    security_report_feature: Optional[SecurityReportFeature] = None,
 ) -> Router:
     """Create and configure aiogram Router with all bot commands."""
     router = Router()
@@ -51,6 +54,7 @@ def create_bot_router(
             f"• /new_devices - List all discovered network devices\n"
             f"• /photo - Ambient light sensor reading\n"
             f"• /digest - Flush queued batch notifications immediately\n"
+            f"• /security_report [email] - Run HTTP(S) & SimpleTessera audit\n"
             f"• /help - Display this commands list"
         )
         await message.answer(text, parse_mode=ParseMode.HTML)
@@ -230,5 +234,34 @@ def create_bot_router(
             lines.append(f"{status_ico} <code>{f_name:18}</code>: every {f_cfg.interval_seconds}s (mode: {mode})")
 
         await message.answer("\n".join(lines), parse_mode=ParseMode.HTML)
+
+    @router.message(Command("security_report"))
+    async def cmd_security_report(message: Message) -> None:
+        if not security_report_feature:
+            await message.answer("ℹ️ Security report feature is not initialized.")
+            return
+        args_text = (message.text or "").lower()
+        send_email = "email" in args_text.split()[1:]
+        await message.answer("🛡️ Running HTTP(S) & SimpleTessera security audit...")
+        try:
+            res = await security_report_feature.execute(force_email=True if send_email else None, bypass_enabled=True)
+            status = res.get("status", "UNKNOWN")
+            findings = res.get("findings", [])
+            metrics = res.get("metrics", {})
+            trends = res.get("trends", {})
+            lines = [
+                f"🛡️ <b>Security Report: {html.quote(str(status))}</b>",
+                f"• Endpoints: {metrics.get('endpoints_passed', 0)}/{metrics.get('endpoints_total', 0)} PASS",
+                f"• HTTP(S) Requests: {metrics.get('total_requests', 0):,} (External: {metrics.get('external_requests', 0):,})",
+                f"• New External IPs: {trends.get('new_external_ip_count', 0)}",
+                f"• Email Sent: {'Yes' if res.get('email_sent') else 'No'}",
+                "",
+                "<b>Findings:</b>",
+            ]
+            for f in findings[:8]:
+                lines.append(f"• {html.quote(str(f))}")
+            await message.answer("\n".join(lines), parse_mode=ParseMode.HTML)
+        except Exception as e:
+            await message.answer(f"❌ Security report failed: {html.quote(str(e))}", parse_mode=ParseMode.HTML)
 
     return router

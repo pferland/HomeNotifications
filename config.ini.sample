@@ -183,13 +183,19 @@ alert_expiring_soon = true
 custom_targets = 
 
 [feature:webhooks]
-# Smart home webhook ingestion endpoint (/api/webhook/notify)
+# Smart home & ban-app webhook ingestion endpoint (/api/webhook/notify)
 enabled = true
 interval_seconds = 300
 notify_mode = immediate
 batch_interval_seconds = 300
 api_key = homenotify-secret-key
 allow_unauthenticated = false
+# Ban-alert enrichment options (Fail2Ban, CrowdSec, SSHGuard, WAF, firewall hooks)
+ban_local_log_enrichment = true
+ban_rdns_lookup = true
+apache_sites_dir = /etc/apache2/sites-enabled
+apache_log_dir = /var/log/apache2
+auth_log_path = /var/log/auth.log
 
 [feature:speedtest]
 # Periodic internet speed and latency check
@@ -247,3 +253,37 @@ monitored_tags = kids,console,entertainment
 monitored_macs = 
 alert_active = true
 cooldown_minutes = 60
+
+[feature:security_report]
+# Daily or interval HTTP(S) & SimpleTessera intrusion/error report + real-time tailing
+enabled = true
+schedule_mode = daily
+schedule_time = 00:05
+interval_seconds = 86400
+notify_mode = on_change
+batch_interval_seconds = 3600
+email_enabled = true
+email_mode = always
+email_to = pferland@randomintervals.com
+email_from = security-report@randomintervals.com
+smtp_host = 192.168.1.3
+smtp_port = 25
+smtp_use_tls = false
+smtp_username = 
+smtp_password = 
+email_subject = [HomeLab Security] HTTP(S) & SimpleTessera Intrusion / Error Report
+target_host = localhost
+use_sudo = false
+core_host = 192.168.1.3
+core_collect_via_ssh = true
+syslog_dir = /storage/files/Servers/syslog
+include_legacy_2024 = false
+lookback_hours = 24
+include_demo_logs = true
+report_dir = data/security_reports
+report_retention_count = 30
+notify_telegram_on_alert = true
+realtime_enabled = true
+realtime_interval_seconds = 300
+realtime_burst_threshold = 50
+realtime_cooldown_seconds = 1800

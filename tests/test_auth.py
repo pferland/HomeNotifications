@@ -6,7 +6,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock, patch, MagicMock
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
-import jwt
+jwt = pytest.importorskip("jwt")
 
 from home_notifications.auth import AuthManager
 from home_notifications.config import AppConfig, DeviceConfig, FeatureConfig, OIDCConfig, SystemConfig, TelegramConfig, load_config

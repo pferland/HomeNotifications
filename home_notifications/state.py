@@ -63,6 +63,9 @@ class StateManager:
             "cisco_ports": {},  # port -> {status, speed_mbps, in_octets, out_octets, ...}
             "ups_status": {"status": "ONLINE", "battery_percent": 100, "runtime_mins": 60, "last_check": 0},
             "night_owl": {"last_alert": 0, "active_devices": []},
+            "security_report": {},
+            "security_report_history": [],
+            "security_log_cursors": {},
         }
         self.load()
 
@@ -397,3 +400,19 @@ class StateManager:
 
     def get_night_owl_state(self) -> Dict[str, Any]:
         return self.data.setdefault("night_owl", {"last_alert": 0, "active_devices": []})
+
+    def get_security_report_state(self) -> Dict[str, Any]:
+        return self.data.setdefault("security_report", {})
+
+    def get_security_report_history(self, limit: int = 30) -> List[Dict[str, Any]]:
+        hist = self.data.setdefault("security_report_history", [])
+        return hist[-limit:] if limit > 0 else list(hist)
+
+    def add_security_report_history(self, entry: Dict[str, Any], max_items: int = 30) -> None:
+        hist = self.data.setdefault("security_report_history", [])
+        hist.append(entry)
+        if len(hist) > max_items:
+            self.data["security_report_history"] = hist[-max_items:]
+
+    def get_security_log_cursors(self) -> Dict[str, Any]:
+        return self.data.setdefault("security_log_cursors", {})

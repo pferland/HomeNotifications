@@ -11,6 +11,7 @@ import logging
 import time
 from typing import Any, Dict
 
+from home_notifications.features.ban_alerts import enrich_and_format_ban_webhook, is_ban_webhook
 from home_notifications.features.base import BaseFeature
 
 logger = logging.getLogger(__name__)
@@ -36,24 +37,61 @@ class WebhookFeature(BaseFeature):
         if not self.is_enabled:
             return {"success": False, "error": "Webhook feature is disabled in configuration"}
 
-        title = str(payload.get("title") or payload.get("event") or "Smart Home Event").strip()
-        message = str(payload.get("message") or payload.get("text") or payload.get("description") or "").strip()
-        level = str(payload.get("level") or payload.get("severity") or "INFO").strip().upper()
-        category = str(payload.get("category") or "smart_home").strip()
         force_immediate = bool(payload.get("immediate", payload.get("force_immediate", True)))
 
-        if not message:
-            message = f"Event triggered from source: {source_ip or 'webhook'}"
+        if is_ban_webhook(payload):
+            local_enrich = self.feature_config.get_bool("ban_local_log_enrichment", True)
+            rdns_lookup = self.feature_config.get_bool("ban_rdns_lookup", True)
+            sites_dir = str(
+                self.feature_config.get("apache_sites_dir", "/etc/apache2/sites-enabled")
+            ).strip() or "/etc/apache2/sites-enabled"
+            apache_log_dir = str(
+                self.feature_config.get("apache_log_dir", "/var/log/apache2")
+            ).strip() or "/var/log/apache2"
+            auth_log_path = str(
+                self.feature_config.get("auth_log_path", "/var/log/auth.log")
+            ).strip() or "/var/log/auth.log"
+
+            title, message, level, ban_details = await enrich_and_format_ban_webhook(
+                payload,
+                source_ip=source_ip,
+                local_log_enrichment=local_enrich,
+                rdns_lookup=rdns_lookup,
+                sites_dir=sites_dir,
+                apache_log_dir=apache_log_dir,
+                auth_log_path=auth_log_path,
+            )
+            category = str(
+                payload.get("category") or ban_details.get("app") or "ban"
+            ).strip().lower()
+            entry: Dict[str, Any] = {
+                "timestamp": time.time(),
+                "source_ip": source_ip,
+                "title": title,
+                "message": message,
+                "level": level,
+                "category": category,
+                "ban_details": ban_details,
+            }
+        else:
+            title = str(payload.get("title") or payload.get("event") or "Smart Home Event").strip()
+            message = str(payload.get("message") or payload.get("text") or payload.get("description") or "").strip()
+            level = str(payload.get("level") or payload.get("severity") or "INFO").strip().upper()
+            category = str(payload.get("category") or "smart_home").strip()
+
+            if not message:
+                message = f"Event triggered from source: {source_ip or 'webhook'}"
+
+            entry = {
+                "timestamp": time.time(),
+                "source_ip": source_ip,
+                "title": title,
+                "message": message,
+                "level": level,
+                "category": category,
+            }
 
         # Record event in state
-        entry = {
-            "timestamp": time.time(),
-            "source_ip": source_ip,
-            "title": title,
-            "message": message,
-            "level": level,
-            "category": category,
-        }
         self.state.add_webhook_log(entry)
         await self.state.save()
 

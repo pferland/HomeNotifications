@@ -27,7 +27,9 @@ if sys.prefix == sys.base_prefix and _venv_py.exists() and os.environ.get("_HOME
 import asyncio
 import logging
 import signal
+from typing import List, Optional
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
+from apscheduler.triggers.cron import CronTrigger
 from aiogram import Bot, Dispatcher
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
@@ -42,6 +44,7 @@ from home_notifications.features.photolevel import PhotolevelFeature
 from home_notifications.features.cisco_snmp import CiscoSNMPFeature
 from home_notifications.features.night_owl import NightOwlFeature
 from home_notifications.features.presence import PresenceFeature
+from home_notifications.features.security_report import SecurityReportFeature
 from home_notifications.features.speedtest import SpeedtestFeature
 from home_notifications.features.ssl_cert import SSLCertFeature
 from home_notifications.features.ups_monitor import UPSMonitorFeature
@@ -87,6 +90,7 @@ class HomeNotificationApp:
         self.cisco_feature = CiscoSNMPFeature(self.config, self.state, self.notifier)
         self.ups_feature = UPSMonitorFeature(self.config, self.state, self.notifier)
         self.night_owl_feature = NightOwlFeature(self.config, self.state, self.notifier)
+        self.security_report_feature = SecurityReportFeature(self.config, self.state, self.notifier)
 
         # Web Management UI
         if self.config.system.web_enabled:
@@ -106,6 +110,8 @@ class HomeNotificationApp:
                 cisco_feature=self.cisco_feature,
                 ups_feature=self.ups_feature,
                 night_owl_feature=self.night_owl_feature,
+                security_report_feature=self.security_report_feature,
+                on_features_updated=self.reschedule_features,
             )
         else:
             self.web_server = None
@@ -120,6 +126,7 @@ class HomeNotificationApp:
             photo_feature=self.photo_feature,
             discovery_feature=self.discovery_feature,
             monitor_feature=self.device_feature,
+            security_report_feature=self.security_report_feature,
         )
         self.dp.include_router(router)
 
@@ -257,6 +264,9 @@ class HomeNotificationApp:
             )
             logger.info("Scheduled Night Owl Monitor every %ds", interval)
 
+        # 11.5 Security Report & Real-Time Intrusion Tailer
+        self.schedule_security_report_jobs()
+
         # 12. Periodic batch flush
         self.scheduler.add_job(
             self.notifier.flush_batches,
@@ -266,6 +276,111 @@ class HomeNotificationApp:
             name="Notification Batch Flusher",
         )
         logger.info("Scheduled Notification Batch Flusher every 60s")
+
+    @staticmethod
+    def _parse_schedule_time(raw_time: str) -> tuple[int, int]:
+        try:
+            parts = str(raw_time or "00:05").strip().split(":", 1)
+            hour = int(parts[0])
+            minute = int(parts[1]) if len(parts) > 1 else 0
+            if 0 <= hour <= 23 and 0 <= minute <= 59:
+                return hour, minute
+        except (ValueError, TypeError):
+            pass
+        return 0, 5
+
+    def _remove_job_if_exists(self, job_id: str) -> None:
+        if self.scheduler.get_job(job_id) is not None:
+            try:
+                self.scheduler.remove_job(job_id)
+            except Exception:
+                pass
+        if not self.scheduler.running and hasattr(self.scheduler, "_pending_jobs"):
+            self.scheduler._pending_jobs = [
+                item for item in self.scheduler._pending_jobs if item[0].id != job_id
+            ]
+
+    def schedule_security_report_jobs(self) -> None:
+        """Register or update APScheduler jobs for security_report and real-time tailing."""
+        if not self.security_report_feature.is_enabled:
+            self._remove_job_if_exists("security_report")
+            self._remove_job_if_exists("security_report_realtime")
+            return
+
+        self._remove_job_if_exists("security_report")
+        fcfg = self.security_report_feature.feature_config
+        schedule_mode = str(fcfg.get("schedule_mode", "daily")).strip().lower()
+        if schedule_mode == "daily":
+            hour, minute = self._parse_schedule_time(str(fcfg.get("schedule_time", "00:05")))
+            self.scheduler.add_job(
+                self.security_report_feature.execute,
+                CronTrigger(hour=hour, minute=minute),
+                id="security_report",
+                name="Security Intrusion Report (Daily)",
+                replace_existing=True,
+            )
+            logger.info("Scheduled Security Intrusion Report daily at %02d:%02d", hour, minute)
+        else:
+            interval = max(60, int(fcfg.interval_seconds or 86400))
+            self.scheduler.add_job(
+                self.security_report_feature.execute,
+                "interval",
+                seconds=interval,
+                id="security_report",
+                name="Security Intrusion Report (Interval)",
+                replace_existing=True,
+            )
+            logger.info("Scheduled Security Intrusion Report every %ds", interval)
+
+        if fcfg.get_bool("realtime_enabled", True):
+            rt_interval = max(30, fcfg.get_int("realtime_interval_seconds", 300))
+            self.scheduler.add_job(
+                self.security_report_feature.execute_realtime,
+                "interval",
+                seconds=rt_interval,
+                id="security_report_realtime",
+                name="Security Real-Time Log Tailer",
+                replace_existing=True,
+            )
+            logger.info("Scheduled Security Real-Time Log Tailer every %ds", rt_interval)
+        else:
+            self._remove_job_if_exists("security_report_realtime")
+
+    def reschedule_features(self, updated_names: Optional[List[str]] = None) -> None:
+        """Apply updated feature schedules immediately without restarting the daemon."""
+        if not updated_names or "security_report" in updated_names:
+            self.schedule_security_report_jobs()
+
+        feature_map = {
+            "external_ip": (self.ip_feature, "External IP Monitor"),
+            "flag_status": (self.flag_feature, "Flag Status Monitor"),
+            "photolevel": (self.photo_feature, "Photolevel Monitor"),
+            "network_discovery": (self.discovery_feature, "Network Discovery"),
+            "device_monitor": (self.device_feature, "Device Health Monitor"),
+            "presence": (self.presence_feature, "Resident Presence Monitor"),
+            "ssl_cert": (self.ssl_feature, "SSL Certificate Monitor"),
+            "speedtest": (self.speedtest_feature, "Speedtest Monitor"),
+            "cisco_snmp": (self.cisco_feature, "Cisco Switch Monitor"),
+            "ups_monitor": (self.ups_feature, "UPS Power Monitor"),
+            "night_owl": (self.night_owl_feature, "Night Owl Activity Monitor"),
+        }
+        targets = updated_names if updated_names else list(feature_map.keys())
+        for fname in targets:
+            if fname not in feature_map:
+                continue
+            feat, job_name = feature_map[fname]
+            if feat.is_enabled:
+                interval = max(10, int(feat.feature_config.interval_seconds or 300))
+                self.scheduler.add_job(
+                    feat.execute,
+                    "interval",
+                    seconds=interval,
+                    id=fname,
+                    name=job_name,
+                    replace_existing=True,
+                )
+            else:
+                self._remove_job_if_exists(fname)
 
     async def start(self) -> None:
         """Start the application: scheduler, initial scans, and bot polling."""
@@ -355,6 +470,12 @@ class HomeNotificationApp:
                 await self.cisco_feature.execute()
             except Exception as e:
                 logger.error("Initial Cisco check failed: %s", e)
+
+        if self.security_report_feature.is_enabled:
+            try:
+                await self.security_report_feature.execute_realtime()
+            except Exception as e:
+                logger.error("Initial security real-time cursor warmup failed: %s", e)
 
     async def stop(self) -> None:
         """Gracefully shutdown scheduler, web server, and bot."""

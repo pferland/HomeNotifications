@@ -18,6 +18,70 @@ import yaml
 logger = logging.getLogger(__name__)
 
 
+DEFAULT_SECURITY_ENDPOINTS: List[Dict[str, Any]] = [
+    {
+        "label": "OIDC Discovery (Default Realm)",
+        "url": "https://auth.randomintervals.com/.well-known/openid-configuration",
+        "expected_status": 200,
+    },
+    {
+        "label": "Public Auth OpenAPI Schema",
+        "url": "https://auth.randomintervals.com/openapi.json",
+        "expected_status": 404,
+    },
+    {
+        "label": "Public Auth Swagger Docs",
+        "url": "https://auth.randomintervals.com/docs",
+        "expected_status": 404,
+    },
+    {
+        "label": "OIDC Discovery (pcpidp Realm)",
+        "url": "https://auth.platteclovepork.com/.well-known/openid-configuration",
+        "expected_status": 200,
+    },
+    {
+        "label": "Public pcpidp OpenAPI Schema",
+        "url": "https://auth.platteclovepork.com/openapi.json",
+        "expected_status": 404,
+    },
+    {
+        "label": "MFA Portal Login",
+        "url": "https://mfa.randomintervals.com/portal/login",
+        "expected_status": 200,
+    },
+    {
+        "label": "Public MFA OpenAPI Schema",
+        "url": "https://mfa.randomintervals.com/openapi.json",
+        "expected_status": 404,
+    },
+    {
+        "label": "Internal Admin Console Login",
+        "url": "https://auth-admin.home.randomintervals.com/login",
+        "expected_status": 200,
+    },
+    {
+        "label": "Internal Admin Auth Server Config",
+        "url": "https://auth-admin.home.randomintervals.com/api/config/auth-server",
+        "expected_status": 200,
+    },
+    {
+        "label": "SimpleTessera Demo Portal",
+        "url": "https://demo.simpletessera.org/",
+        "expected_status": 200,
+    },
+    {
+        "label": "SimpleTessera Demo OIDC Discovery",
+        "url": "https://demo.simpletessera.org/.well-known/openid-configuration",
+        "expected_status": 200,
+    },
+    {
+        "label": "PlatteClovePork Orders Portal",
+        "url": "https://orders.platteclovepork.com/",
+        "expected_status": 200,
+    },
+]
+
+
 @dataclass
 class OIDCConfig:
     enabled: bool = False
@@ -424,6 +488,40 @@ def load_config(base_path: Optional[str | Path] = None) -> AppConfig:
             "monitored_macs": "",
             "alert_active": True,
             "cooldown_minutes": 60,
+        },
+        "security_report": {
+            "enabled": True,
+            "interval_seconds": 86400,
+            "notify_mode": "on_change",
+            "batch_interval_seconds": 3600,
+            "schedule_mode": "daily",
+            "schedule_time": "00:05",
+            "email_enabled": True,
+            "email_mode": "always",
+            "email_to": "pferland@randomintervals.com",
+            "email_from": "security-report@randomintervals.com",
+            "smtp_host": "192.168.1.3",
+            "smtp_port": 25,
+            "smtp_use_tls": False,
+            "smtp_username": "",
+            "smtp_password": "",
+            "email_subject": "[HomeLab Security] HTTP(S) & SimpleTessera Intrusion / Error Report",
+            "target_host": "localhost",
+            "use_sudo": False,
+            "core_host": "192.168.1.3",
+            "core_collect_via_ssh": True,
+            "syslog_dir": "/storage/files/Servers/syslog",
+            "include_legacy_2024": False,
+            "lookback_hours": 24,
+            "include_demo_logs": True,
+            "report_dir": "data/security_reports",
+            "report_retention_count": 30,
+            "notify_telegram_on_alert": True,
+            "realtime_enabled": True,
+            "realtime_interval_seconds": 300,
+            "realtime_burst_threshold": 50,
+            "realtime_cooldown_seconds": 1800,
+            "endpoints": json.dumps(DEFAULT_SECURITY_ENDPOINTS),
         },
     }
 

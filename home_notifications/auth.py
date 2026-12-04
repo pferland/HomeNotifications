@@ -13,8 +13,12 @@ import urllib.parse
 from typing import Any, Dict, List, Optional
 
 import aiohttp
-import jwt
-from jwt import PyJWKClient
+try:
+    import jwt
+    from jwt import PyJWKClient
+except ImportError:  # pragma: no cover - optional when OIDC is disabled
+    jwt = None  # type: ignore[assignment]
+    PyJWKClient = None  # type: ignore[assignment,misc]
 
 from home_notifications.config import OIDCConfig
 
@@ -160,6 +164,8 @@ class AuthManager:
 
     async def exchange_code(self, code: str, state: str) -> Dict[str, Any]:
         """Exchange authorization code with IdP token endpoint and validate identity."""
+        if jwt is None:
+            raise RuntimeError("PyJWT is required when OIDC auth is enabled")
         state_data = self._pending_states.pop(state, None)
         if not state_data:
             raise ValueError("Invalid or unknown OIDC state parameter")
@@ -259,6 +265,8 @@ class AuthManager:
         self, id_token: str, nonce: Optional[str] = None
     ) -> Dict[str, Any]:
         """Validate OIDC ID Token signature, issuer, audience, and nonce."""
+        if jwt is None or PyJWKClient is None:
+            raise RuntimeError("PyJWT is required when OIDC auth is enabled")
         jwks_uri = await self.get_jwks_uri()
         if self._jwks_client is None or self._jwks_client.jwks_uri != jwks_uri:
             self._jwks_client = PyJWKClient(
@@ -294,6 +302,8 @@ class AuthManager:
 
     def create_session_token(self, user: Dict[str, Any]) -> str:
         """Create a signed JWT session token for the browser session cookie."""
+        if jwt is None:
+            raise RuntimeError("PyJWT is required when OIDC auth is enabled")
         now = int(time.time())
         payload = {
             "sub": str(user.get("sub", "")),
@@ -310,6 +320,8 @@ class AuthManager:
         """Verify the browser's signed JWT session cookie."""
         if not token:
             return None
+        if jwt is None:
+            raise RuntimeError("PyJWT is required when OIDC auth is enabled")
         try:
             payload = jwt.decode(
                 token,
@@ -345,6 +357,8 @@ class AuthManager:
                     }
 
         # 2. Check if token is a session JWT
+        if jwt is None:
+            raise RuntimeError("PyJWT is required when OIDC auth is enabled")
         session_claims = self.verify_session_token(token)
         if session_claims:
             return session_claims

@@ -255,6 +255,37 @@ document.addEventListener('DOMContentLoaded', () => {
         { key: 'api_key', label: 'Secret Webhook API Key', type: 'text', default: 'homenotify-secret-key' }
       ]
     },
+    security_report: {
+      title: 'HTTP(S) & SimpleTessera Security Report',
+      icon: '🛡️',
+      category: 'security',
+      desc: 'Analyzes Apache HTTP(S) & SimpleTessera logs, checks live endpoints, emails daily HTML digests, and runs real-time intrusion tailing.',
+      suboptions: [
+        { key: 'schedule_mode', label: 'Schedule Mode', type: 'select', choices: ['daily', 'interval'], default: 'daily' },
+        { key: 'schedule_time', label: 'Daily Run Time (HH:MM)', type: 'text', default: '00:05' },
+        { key: 'email_enabled', label: 'Enable Email Delivery', type: 'checkbox', default: true },
+        { key: 'email_mode', label: 'Email Trigger Mode', type: 'select', choices: ['always', 'warnings_and_alerts', 'alerts_only'], default: 'always' },
+        { key: 'email_to', label: 'Recipient Email(s) (comma-separated)', type: 'text', default: 'pferland@randomintervals.com' },
+        { key: 'email_from', label: 'Sender Email', type: 'text', default: 'security-report@randomintervals.com' },
+        { key: 'smtp_host', label: 'SMTP Relay Host', type: 'text', default: '192.168.1.3' },
+        { key: 'smtp_port', label: 'SMTP Relay Port', type: 'number', default: 25 },
+        { key: 'smtp_use_tls', label: 'SMTP Use STARTTLS', type: 'checkbox', default: false },
+        { key: 'smtp_username', label: 'SMTP Username (optional)', type: 'text', default: '' },
+        { key: 'smtp_password', label: 'SMTP Password (optional)', type: 'text', default: '' },
+        { key: 'email_subject', label: 'Email Subject Base', type: 'text', default: '[HomeLab Security] HTTP(S) & SimpleTessera Intrusion / Error Report' },
+        { key: 'notify_telegram_on_alert', label: 'Telegram Alert on WARNING/ALERT', type: 'checkbox', default: true },
+        { key: 'realtime_enabled', label: 'Real-Time Log Tailer', type: 'checkbox', default: true },
+        { key: 'realtime_interval_seconds', label: 'Real-Time Check Interval (sec)', type: 'number', default: 300 },
+        { key: 'realtime_burst_threshold', label: '4xx/5xx Burst Alert Threshold', type: 'number', default: 50 },
+        { key: 'realtime_cooldown_seconds', label: 'Real-Time Alert Cooldown (sec)', type: 'number', default: 1800 },
+        { key: 'lookback_hours', label: 'Report Lookback Window (hours)', type: 'number', default: 24 },
+        { key: 'core_host', label: 'Core Server Host/IP', type: 'text', default: '192.168.1.3' },
+        { key: 'core_collect_via_ssh', label: 'Collect Core Apache Logs via SSH', type: 'checkbox', default: true },
+        { key: 'include_demo_logs', label: 'Include SimpleTessera-Demo Logs', type: 'checkbox', default: true },
+        { key: 'report_retention_count', label: 'Retained Snapshot Reports', type: 'number', default: 30 },
+        { key: 'endpoints', label: 'Endpoint Checks (JSON array)', type: 'textarea', default: '[]' }
+      ]
+    },
     speedtest: {
       title: 'Internet Speed & WAN Quality',
       icon: '⚡',
@@ -902,6 +933,7 @@ document.addEventListener('DOMContentLoaded', () => {
       'cisco_snmp',
       'ups_monitor',
       'access_logs',
+      'security_report',
       'webhooks',
       'night_owl',
       'photolevel',
@@ -1116,6 +1148,44 @@ document.addEventListener('DOMContentLoaded', () => {
       } else if (k === 'access_logs') {
         headlineHtml = isEnabled ? '<span>SSH Audit Active</span>' : 'Disabled';
         detailHtml = `Audits auth.log • Trigger at ${fcfg.options?.failed_login_threshold || 3} failed logins`;
+      } else if (k === 'security_report') {
+        if (!isEnabled) {
+          headlineHtml = 'Disabled';
+          detailHtml = 'HTTP(S) & SimpleTessera audit inactive';
+        } else {
+          const latest = summaryInfo.latest || {};
+          const verdict = latest.status || summaryInfo.status_badge || 'SCHEDULED';
+          const schedMode = String(fcfg.options?.schedule_mode || 'daily').toLowerCase();
+          const schedLabel = schedMode === 'daily' ? `Daily ${fcfg.options?.schedule_time || '00:05'}` : `Every ${fcfg.interval_seconds || 86400}s`;
+          if (verdict === 'ALERT') {
+            badgeClass = 'badge-danger';
+            badgeText = '🚨 ALERT';
+            headlineHtml = `<span style="color:var(--danger)">ALERT (${(latest.findings || []).length} findings)</span>`;
+          } else if (verdict === 'WARNING') {
+            badgeClass = 'badge-warning';
+            badgeText = '▲ WARNING';
+            headlineHtml = `<span style="color:var(--warning)">WARNING (${(latest.findings || []).length} findings)</span>`;
+          } else if (verdict === 'CLEAN') {
+            badgeClass = 'badge-success';
+            badgeText = '● CLEAN';
+            headlineHtml = `<span style="color:var(--success)">CLEAN</span>`;
+          } else {
+            badgeClass = 'badge-success';
+            badgeText = '● Scheduled';
+            headlineHtml = `<span>${escapeHtml(schedLabel)}</span>`;
+          }
+          const deltaCnt = latest.trends?.new_external_ip_count;
+          const deltaStr = deltaCnt !== undefined ? ` • +${deltaCnt} new ext IPs` : '';
+          detailHtml = `${escapeHtml(schedLabel)} • ${escapeHtml(fcfg.options?.email_to || 'No email')}${escapeHtml(deltaStr)}`;
+          quickActionHtml = `
+            <div style="display: flex; gap: 6px; flex-wrap: wrap;">
+              <button type="button" class="btn btn-secondary btn-sm btn-tile-sec-run" title="Run security report now">🛡️ Run</button>
+              <button type="button" class="btn btn-secondary btn-sm btn-tile-sec-email" title="Run & email report now">📧 Email</button>
+              <a href="/api/security_report/latest" target="_blank" rel="noopener" class="btn btn-secondary btn-sm" style="text-decoration:none;" onclick="event.stopPropagation();">📄 Latest</a>
+              <button type="button" class="btn btn-secondary btn-sm btn-tile-sec-history" title="View report history">🕒 History</button>
+            </div>
+          `;
+        }
       } else if (k === 'webhooks') {
         headlineHtml = isEnabled ? '<span>Webhook Ingestion Ready</span>' : 'Disabled';
         detailHtml = 'POST /api/webhook/notify receiver active';
@@ -1227,6 +1297,93 @@ document.addEventListener('DOMContentLoaded', () => {
         } finally {
           btn.disabled = false;
           btn.textContent = '🔒 Probe';
+        }
+      });
+    });
+
+    async function triggerSecurityReport(sendEmail, btn, origLabel) {
+      btn.disabled = true;
+      btn.textContent = 'Running...';
+      try {
+        const res = await fetch('/api/security_report/run', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ send_email: sendEmail })
+        });
+        const d = await res.json();
+        if (d.success) {
+          showToast(`✓ Security Report: ${d.status}${d.email_sent ? ' (email sent)' : ''}`);
+          await loadStatus();
+        } else {
+          showToast(`Security report failed: ${d.error || 'Unknown'}`);
+        }
+      } catch (err) {
+        showToast(`Security report failed: ${err}`);
+      } finally {
+        btn.disabled = false;
+        btn.textContent = origLabel;
+      }
+    }
+
+    container.querySelectorAll('.btn-tile-sec-run').forEach(btn => {
+      btn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        triggerSecurityReport(false, btn, '🛡️ Run');
+      });
+    });
+
+    container.querySelectorAll('.btn-tile-sec-email').forEach(btn => {
+      btn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        triggerSecurityReport(true, btn, '📧 Email');
+      });
+    });
+
+    container.querySelectorAll('.btn-tile-sec-history').forEach(btn => {
+      btn.addEventListener('click', async (e) => {
+        e.stopPropagation();
+        try {
+          const res = await fetch('/api/security_report/history');
+          const d = await res.json();
+          if (!d.success) {
+            showToast(`Failed to load history: ${d.error || 'Unknown'}`);
+            return;
+          }
+          const rows = (d.history || []).map(item => `
+            <tr>
+              <td style="padding:8px;border-bottom:1px solid var(--border-color);font-size:12px;">${escapeHtml(item.generated_at || '')}</td>
+              <td style="padding:8px;border-bottom:1px solid var(--border-color);font-size:12px;font-weight:600;">${escapeHtml(item.status || '')}</td>
+              <td style="padding:8px;border-bottom:1px solid var(--border-color);font-size:12px;">${(item.findings || []).length}</td>
+              <td style="padding:8px;border-bottom:1px solid var(--border-color);font-size:12px;">${item.email_sent ? '✓ Sent' : '—'}</td>
+              <td style="padding:8px;border-bottom:1px solid var(--border-color);text-align:right;">
+                <a href="/api/security_report/report/${encodeURIComponent(item.filename)}" target="_blank" rel="noopener" class="btn btn-secondary btn-xs" style="text-decoration:none;">View HTML</a>
+              </td>
+            </tr>
+          `).join('');
+          let overlay = document.getElementById('sec-history-modal');
+          if (!overlay) {
+            overlay = document.createElement('div');
+            overlay.id = 'sec-history-modal';
+            overlay.className = 'modal-overlay';
+            document.body.appendChild(overlay);
+          }
+          overlay.innerHTML = `
+            <div class="modal" style="max-width:680px;">
+              <div class="modal-header">
+                <h3>🛡️ Security Report History</h3>
+                <button class="modal-close" id="btn-close-sec-history">&times;</button>
+              </div>
+              <div class="modal-body" style="max-height:70vh;overflow-y:auto;">
+                ${rows ? `<table style="width:100%;border-collapse:collapse;"><thead><tr><th style="text-align:left;padding:8px;border-bottom:1px solid var(--border-color);">Generated</th><th style="text-align:left;padding:8px;border-bottom:1px solid var(--border-color);">Status</th><th style="text-align:left;padding:8px;border-bottom:1px solid var(--border-color);">Findings</th><th style="text-align:left;padding:8px;border-bottom:1px solid var(--border-color);">Email</th><th></th></tr></thead><tbody>${rows}</tbody></table>` : '<p style="color:var(--text-muted);">No reports generated yet.</p>'}
+              </div>
+            </div>
+          `;
+          overlay.classList.add('open');
+          overlay.onclick = (ev) => { if (ev.target === overlay) overlay.classList.remove('open'); };
+          const closeBtn = document.getElementById('btn-close-sec-history');
+          if (closeBtn) closeBtn.onclick = () => overlay.classList.remove('open');
+        } catch (err) {
+          showToast(`Failed loading report history: ${err}`);
         }
       });
     });
@@ -3441,6 +3598,30 @@ document.addEventListener('DOMContentLoaded', () => {
                 </label>
               </div>
             `;
+          } else if (opt.type === 'select') {
+            const choicesHtml = (opt.choices || []).map(ch =>
+              `<option value="${escapeHtml(ch)}" ${String(currVal) === String(ch) ? 'selected' : ''}>${escapeHtml(ch)}</option>`
+            ).join('');
+            return `
+              <div class="sub-opt-item form-group" style="margin-bottom: 0; padding: 10px 14px; background: var(--border-subtle); border: 1px solid var(--border-color); border-radius: var(--radius-sm);">
+                <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px;">
+                  <label for="modal-opt-${escapeHtml(opt.key)}" style="font-size: 12.5px; font-weight: 500; margin-bottom: 0; color: var(--text-main);">${escapeHtml(opt.label)}</label>
+                  <code style="font-size: 10.5px; color: var(--text-muted);">${escapeHtml(opt.key)}</code>
+                </div>
+                <select class="input modal-sub-opt-input" data-opt-key="${escapeHtml(opt.key)}" id="modal-opt-${escapeHtml(opt.key)}" style="width: 100%;">${choicesHtml}</select>
+              </div>
+            `;
+          } else if (opt.type === 'textarea') {
+            const textVal = (typeof currVal === 'object' && currVal !== null) ? JSON.stringify(currVal, null, 2) : String(currVal !== undefined && currVal !== null ? currVal : '');
+            return `
+              <div class="sub-opt-item form-group" style="margin-bottom: 0; padding: 10px 14px; background: var(--border-subtle); border: 1px solid var(--border-color); border-radius: var(--radius-sm); grid-column: 1 / -1;">
+                <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px;">
+                  <label for="modal-opt-${escapeHtml(opt.key)}" style="font-size: 12.5px; font-weight: 500; margin-bottom: 0; color: var(--text-main);">${escapeHtml(opt.label)}</label>
+                  <code style="font-size: 10.5px; color: var(--text-muted);">${escapeHtml(opt.key)}</code>
+                </div>
+                <textarea rows="6" class="input modal-sub-opt-input" data-opt-key="${escapeHtml(opt.key)}" id="modal-opt-${escapeHtml(opt.key)}" style="width: 100%; font-family: monospace; font-size: 11.5px;">${escapeHtml(textVal)}</textarea>
+              </div>
+            `;
           } else {
             return `
               <div class="sub-opt-item form-group" style="margin-bottom: 0; padding: 10px 14px; background: var(--border-subtle); border: 1px solid var(--border-color); border-radius: var(--radius-sm);">
@@ -3522,6 +3703,13 @@ document.addEventListener('DOMContentLoaded', () => {
           } else if (input.type === 'number') {
             const v = parseFloat(input.value);
             options[k] = isNaN(v) ? 0 : v;
+          } else if (input.tagName === 'TEXTAREA' && k === 'endpoints') {
+            const rawTxt = input.value.trim();
+            try {
+              options[k] = JSON.parse(rawTxt);
+            } catch (e) {
+              options[k] = rawTxt;
+            }
           } else {
             options[k] = input.value.trim();
           }
@@ -4193,6 +4381,13 @@ document.addEventListener('DOMContentLoaded', () => {
           } else if (input.type === 'number') {
             const v = parseFloat(input.value);
             options[k] = isNaN(v) ? 0 : v;
+          } else if (input.tagName === 'TEXTAREA' && k === 'endpoints') {
+            const rawTxt = input.value.trim();
+            try {
+              options[k] = JSON.parse(rawTxt);
+            } catch (e) {
+              options[k] = rawTxt;
+            }
           } else {
             options[k] = input.value.trim();
           }
