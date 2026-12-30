@@ -196,6 +196,15 @@ ban_rdns_lookup = true
 apache_sites_dir = /etc/apache2/sites-enabled
 apache_log_dir = /var/log/apache2
 auth_log_path = /var/log/auth.log
+# External DNS verification to confirm whether a domain has a public record
+external_dns_enabled = true
+external_dns_server = 1.1.1.1
+external_dns_timeout = 2.0
+# Optional comma-separated domain/wildcard overrides (e.g., *.example.com)
+public_domains = 
+internal_domains = 
+# Suppress Telegram alerts for 404-only ban webhooks (Fail2Ban still bans the IP)
+ignore_404_alerts = true
 
 [feature:speedtest]
 # Periodic internet speed and latency check
@@ -283,7 +292,20 @@ include_demo_logs = true
 report_dir = data/security_reports
 report_retention_count = 30
 notify_telegram_on_alert = true
+# Send a rendered landscape PDF of the Security Report to Telegram
+telegram_pdf_enabled = true
+# always = send PDF on every report generation; on_alert = WARNING/ALERT only; never = disabled
+telegram_pdf_mode = always
 realtime_enabled = true
 realtime_interval_seconds = 300
 realtime_burst_threshold = 50
 realtime_cooldown_seconds = 1800
+# External DNS verification (queries 1.1.1.1 directly, bypassing local LAN DNS)
+external_dns_enabled = true
+external_dns_server = 1.1.1.1
+external_dns_timeout = 2.0
+# Optional comma-separated domain/wildcard overrides (e.g., *.example.com)
+public_domains = 
+internal_domains = 
+# Suppress Telegram alerts for 404-only ban webhooks (Fail2Ban still bans the IP)
+ignore_404_alerts = true

@@ -307,11 +307,14 @@ async def test_realtime_cursor_tailing_and_rotation(tmp_path: Path):
     assert alerts1 == []
     mock_bot.send_message.assert_not_called()
 
-    # Append external hit on internal vhost + burst of 5 errors from 198.51.100.7
+    # Append external hit on internal vhost + burst of 5 non-404 errors (403) from 198.51.100.7
+    # plus 6 404s from 198.51.100.8 (which must NOT trigger a burst alert)
     with open(log_file, "a", encoding="utf-8") as f:
         f.write(_apache_line("203.0.113.11", "/login", 403) + "\n")
         for i in range(5):
-            f.write(_apache_line("198.51.100.7", f"/p{i}", 404) + "\n")
+            f.write(_apache_line("198.51.100.7", f"/p{i}", 403) + "\n")
+        for i in range(6):
+            f.write(_apache_line("198.51.100.8", f"/missing{i}", 404) + "\n")
 
     alerts2 = await feature.execute_realtime(
         apache_log_dir=str(apache_dir),
@@ -321,6 +324,7 @@ async def test_realtime_cursor_tailing_and_rotation(tmp_path: Path):
     keys = {a["cooldown_key"] for a in alerts2}
     assert "sec_rt_internal_admin_ssl_access_203.0.113.11" in keys
     assert "sec_rt_burst_198.51.100.7" in keys
+    assert "sec_rt_burst_198.51.100.8" not in keys
     assert mock_bot.send_message.call_count >= 2
 
     # Repeating immediately should be suppressed by cooldown
@@ -449,3 +453,253 @@ async def test_web_api_security_report_endpoints(tmp_path: Path, aiohttp_client)
     # Path traversal / invalid filename must be rejected
     resp_bad = await client.get("/api/security_report/report/..%2F..%2Fetc%2Fpasswd")
     assert resp_bad.status == 400
+
+
+def test_security_report_public_vhost_with_subpath_require_ip_and_dns(tmp_path: Path):
+    """Public vhosts with subpath Require ip (<Location /docs>) must stay PUBLIC,
+    while domains with NXDOMAIN on 1.1.1.1 are classified INTERNAL."""
+    sites_dir = tmp_path / "sites"
+    apache_dir = tmp_path / "apache"
+    st_dir = tmp_path / "st_logs"
+    sites_dir.mkdir()
+    apache_dir.mkdir()
+    st_dir.mkdir()
+
+    # Public vhost that restricts only /docs and /admin with Require ip
+    (sites_dir / "010-auth.conf").write_text(
+        "<VirtualHost *:443>\n"
+        "  ServerName auth.randomintervals.com\n"
+        "  ProxyPass / http://127.0.0.1:2443/\n"
+        "  <Location /docs>\n"
+        "    Require ip 192.168.0.0/16\n"
+        "  </Location>\n"
+        "  CustomLog /var/log/apache2/auth_ssl_access.log combined\n"
+        "</VirtualHost>\n",
+        encoding="utf-8",
+    )
+    # Internal-only domain with NO Apache Require ip, detected via 1.1.1.1 NXDOMAIN
+    (sites_dir / "025-nas.conf").write_text(
+        "<VirtualHost *:443>\n"
+        "  ServerName nas.randomintervals.com\n"
+        "  CustomLog /var/log/apache2/nas_ssl_access.log combined\n"
+        "</VirtualHost>\n",
+        encoding="utf-8",
+    )
+
+    (apache_dir / "auth_ssl_access.log").write_text(
+        _apache_line("8.8.8.8", "/.well-known/openid-configuration", 200) + "\n",
+        encoding="utf-8",
+    )
+    (apache_dir / "nas_ssl_access.log").write_text(
+        _apache_line("8.8.8.8", "/", 200) + "\n",
+        encoding="utf-8",
+    )
+
+    def fake_dns(host, server, timeout):
+        if host == "auth.randomintervals.com":
+            return {"status": "public", "records": ["93.184.216.34"], "cnames": [], "dns_server": server}
+        return {"status": "nxdomain", "records": [], "cnames": [], "dns_server": server}
+
+    data = collect_local_data(
+        lookback_hours=24,
+        include_demo_logs=False,
+        sites_dir=str(sites_dir),
+        apache_log_dir=str(apache_dir),
+        simpletessera_log_dir=str(st_dir),
+        run_hardening_checks=False,
+        dns_lookup_fn=fake_dns,
+    )
+    by_stream = {v["stream"]: v for v in data["apache_access"]}
+
+    assert by_stream["auth_ssl_access"]["internal_only"] is False
+    assert by_stream["auth_ssl_access"]["dns_status"] == "public"
+    assert by_stream["auth_ssl_access"]["verdict"] == "CLEAN"
+
+    assert by_stream["nas_ssl_access"]["internal_only"] is True
+    assert by_stream["nas_ssl_access"]["dns_status"] == "nxdomain"
+    assert by_stream["nas_ssl_access"]["verdict"] == "ALERT"
+
+
+def test_security_audit_excludes_404_from_blocked_probes_and_error_samples(tmp_path: Path):
+    """404s must not pollute ext_blocked_probes or recent Apache error audit samples."""
+    from home_notifications.features.security_report import categorize_apache_error
+
+    cat_fne, ignore_fne = categorize_apache_error(
+        "[Tue Dec 29 23:00:00 2026] [core:info] [pid 1] AH00128: File does not exist: /var/www/html/wp-login.php"
+    )
+    assert ignore_fne is True
+    assert "404" in cat_fne
+
+    cat_php, ignore_php = categorize_apache_error(
+        "[Tue Dec 29 23:00:00 2026] [proxy_fcgi:error] Primary script unknown"
+    )
+    assert ignore_php is True
+
+    sites_dir = tmp_path / "sites"
+    apache_dir = tmp_path / "apache"
+    st_dir = tmp_path / "st_logs"
+    sites_dir.mkdir()
+    apache_dir.mkdir()
+    st_dir.mkdir()
+
+    (sites_dir / "005-www.conf").write_text(
+        "<VirtualHost *:443>\n"
+        "  ServerName www.randomintervals.com\n"
+        "  CustomLog /var/log/apache2/www_ssl_access.log combined\n"
+        "</VirtualHost>\n",
+        encoding="utf-8",
+    )
+    (apache_dir / "www_ssl_access.log").write_text(
+        _apache_line("8.8.8.8", "/nonexistent.php", 404) + "\n"
+        + _apache_line("8.8.8.8", "/admin", 403) + "\n",
+        encoding="utf-8",
+    )
+
+    def fake_dns(host, server, timeout):
+        return {"status": "public", "records": ["206.245.177.201"], "cnames": [], "dns_server": server}
+
+    data = collect_local_data(
+        lookback_hours=24,
+        include_demo_logs=False,
+        sites_dir=str(sites_dir),
+        apache_log_dir=str(apache_dir),
+        simpletessera_log_dir=str(st_dir),
+        run_hardening_checks=False,
+        dns_lookup_fn=fake_dns,
+    )
+    vh = data["apache_access"][0]
+    assert vh["blocked_count"] == 1
+    blocked_paths = [p for p, _ in vh["top_ext_blocked"]]
+    assert any("403" in p for p in blocked_paths)
+    assert not any("404" in p for p in blocked_paths)
+
+
+def test_null_byte_prefixed_internal_ip_not_flagged_as_external(tmp_path: Path):
+    """Log lines prefixed with NUL bytes (e.g. after reboot/logrotate) must not misclassify LAN IPs."""
+    from home_notifications.features.security_report import is_internal_ip
+
+    assert is_internal_ip("\x00\x00\x00192.168.1.160") is True
+    assert is_internal_ip("\x00\x008.8.8.8") is False
+
+    sites_dir = tmp_path / "sites"
+    apache_dir = tmp_path / "apache"
+    st_dir = tmp_path / "st_logs"
+    sites_dir.mkdir()
+    apache_dir.mkdir()
+    st_dir.mkdir()
+
+    (sites_dir / "020-auth-admin.conf").write_text(
+        "<VirtualHost *:443>\n"
+        "  ServerName auth-admin.home.randomintervals.com\n"
+        "  <Location />\n"
+        "    Require ip 192.168.0.0/16\n"
+        "  </Location>\n"
+        "  CustomLog /var/log/apache2/auth_admin_ssl_access.log combined\n"
+        "</VirtualHost>\n",
+        encoding="utf-8",
+    )
+    (apache_dir / "auth_admin_ssl_access.log").write_text(
+        ("\x00" * 50) + _apache_line("192.168.1.160", "/login?message=session_expired", 200) + "\n",
+        encoding="utf-8",
+    )
+
+    data = collect_local_data(
+        lookback_hours=24,
+        include_demo_logs=False,
+        sites_dir=str(sites_dir),
+        apache_log_dir=str(apache_dir),
+        simpletessera_log_dir=str(st_dir),
+        run_hardening_checks=False,
+    )
+    vh = data["apache_access"][0]
+    assert vh["internal"] == 1
+    assert vh["external"] == 0
+    assert vh["verdict"] == "CLEAN"
+
+
+def test_render_pdf_from_html_injects_landscape_css(tmp_path: Path):
+    from home_notifications.features.security_report import render_pdf_from_html
+
+    out_pdf = tmp_path / "out.pdf"
+    captured_html = []
+
+    def fake_run(cmd, capture_output, text, timeout):
+        # cmd = [weasyprint, tmp_html, pdf_path]
+        captured_html.append(Path(cmd[1]).read_text(encoding="utf-8"))
+        Path(cmd[2]).write_bytes(b"%PDF-1.4\n" + b"x" * 250)
+        res = MagicMock()
+        res.returncode = 0
+        res.stderr = ""
+        res.stdout = ""
+        return res
+
+    with patch("shutil.which", side_effect=lambda name: "/usr/bin/weasyprint" if name == "weasyprint" else None), \
+         patch("subprocess.run", side_effect=fake_run):
+        ok, err = render_pdf_from_html("<html><head><title>R</title></head><body>Hi</body></html>", str(out_pdf))
+
+    assert ok is True
+    assert err == ""
+    assert out_pdf.is_file()
+    assert "@page { size: A4 landscape; margin: 10mm; }" in captured_html[0]
+
+
+@pytest.mark.asyncio
+async def test_security_report_execute_sends_pdf_to_telegram_and_falls_back(tmp_path: Path):
+    _, state, mock_bot, _, feature = _make_app_env(tmp_path)
+    mock_bot.send_document = AsyncMock(return_value=True)
+
+    fake_data = {
+        "collected_at": "2026-12-30 00:05:00",
+        "lookback_hours": 24,
+        "apache_access": [],
+        "apache_error": [],
+        "legacy_access": {"files": 0, "total": 0, "statuses": {}},
+        "simpletessera_audit": [],
+        "simpletessera_trace": [],
+        "hardening": {"sockets": {}, "log_permissions": {"ok": True, "checked_dirs": 1, "checked_files": 1, "issues": []}, "services": {}},
+        "all_external_ips": [],
+    }
+    fake_core = {
+        "access": {"available": False, "verdict": "CLEAN", "total": 0, "internal": 0, "external": 0,
+                   "recent": 0, "recent_external": 0, "blocked_count": 0, "five_xx_count": 0,
+                   "statuses": {}, "ext_statuses": {}, "top_ext_ips": [], "all_ext_ips": [],
+                   "top_ext_2xx_3xx": [], "top_ext_blocked": [], "recent_five_xx": [],
+                   "stream": "core", "server_name": "core", "internal_only": True, "reason": ""},
+        "error": {"available": False, "total": 0, "categories": [], "recent_48h": [], "recent_48h_count": 0},
+    }
+
+    def fake_pdf_ok(html_content, pdf_path, timeout=60):
+        Path(pdf_path).write_bytes(b"%PDF-1.4\n" + b"0" * 300)
+        return True, ""
+
+    with patch("home_notifications.features.security_report.collect_local_data", return_value=fake_data), \
+         patch("home_notifications.features.security_report.collect_core_logs", return_value=fake_core), \
+         patch("home_notifications.features.security_report.probe_live_endpoints", return_value=[]), \
+         patch("home_notifications.features.security_report.render_pdf_from_html", side_effect=fake_pdf_ok):
+        res = await feature.execute(force_email=False)
+
+    assert res["success"] is True
+    assert res["pdf_sent"] is True
+    mock_bot.send_document.assert_called_once()
+    mock_bot.send_message.assert_not_called()
+    assert (feature.get_report_dir() / "latest.pdf").is_file()
+
+    # If PDF render fails on an ALERT report, fall back to text-only Telegram alert
+    mock_bot.send_document.reset_mock()
+    mock_bot.send_message.reset_mock()
+    fake_data_alert = dict(fake_data)
+    fake_data_alert["hardening"] = {
+        "sockets": {"2443": {"listeners": ["0.0.0.0:2443"], "loopback_only": False}},
+        "log_permissions": {"ok": True, "checked_dirs": 1, "checked_files": 1, "issues": []},
+        "services": {},
+    }
+    with patch("home_notifications.features.security_report.collect_local_data", return_value=fake_data_alert), \
+         patch("home_notifications.features.security_report.collect_core_logs", return_value=fake_core), \
+         patch("home_notifications.features.security_report.probe_live_endpoints", return_value=[]), \
+         patch("home_notifications.features.security_report.render_pdf_from_html", return_value=(False, "no renderer")):
+        res2 = await feature.execute(force_email=False)
+
+    assert res2["pdf_sent"] is False
+    assert "no renderer" in res2["pdf_error"]
+    mock_bot.send_document.assert_not_called()
+    mock_bot.send_message.assert_called_once()

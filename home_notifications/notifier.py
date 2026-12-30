@@ -12,6 +12,7 @@ import time
 from typing import List, Optional
 from aiogram import Bot
 from aiogram.enums import ParseMode
+from aiogram.types import FSInputFile
 
 from home_notifications.config import AppConfig, FeatureConfig
 from home_notifications.state import QueuedNotification, StateManager
@@ -192,4 +193,46 @@ class NotificationDispatcher:
             return True
         except Exception as e:
             logger.error("Error sending Telegram message to %s: %s", chat_id, e)
+            return False
+
+    async def send_document(
+        self,
+        file_path: str,
+        caption: str = "",
+        filename: Optional[str] = None,
+    ) -> bool:
+        """Send a file (e.g. PDF report) to the configured Telegram chat with optional HTML caption."""
+        if not self.is_enabled():
+            logger.info("Telegram notifications are globally disabled. Document suppressed.")
+            return False
+
+        if self.is_paused():
+            rem = self.get_pause_remaining()
+            logger.info("Telegram notifications are paused (%ds remaining). Document suppressed.", rem)
+            return False
+
+        if not self.bot:
+            logger.debug("No active bot session; dry-run document suppressed.")
+            return False
+
+        chat_id = self.config.telegram.chat_id
+        if not chat_id:
+            logger.warning("Telegram CHATID not set, cannot send document")
+            return False
+
+        safe_caption = caption.strip()
+        if len(safe_caption) > 1020:
+            safe_caption = safe_caption[:1017] + "..."
+
+        try:
+            doc = FSInputFile(path=file_path, filename=filename)
+            await self.bot.send_document(
+                chat_id=chat_id,
+                document=doc,
+                caption=safe_caption or None,
+                parse_mode=ParseMode.HTML if safe_caption else None,
+            )
+            return True
+        except Exception as e:
+            logger.error("Error sending Telegram document %s to %s: %s", file_path, chat_id, e)
             return False

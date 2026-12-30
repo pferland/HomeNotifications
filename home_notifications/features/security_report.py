@@ -28,6 +28,7 @@ import logging
 import os
 from pathlib import Path
 import re
+import shutil
 import smtplib
 import socket
 import ssl
@@ -41,6 +42,13 @@ import urllib.request
 
 from home_notifications.config import DEFAULT_SECURITY_ENDPOINTS
 from home_notifications.features.base import BaseFeature
+from home_notifications.features.vhost_classifier import (
+    DEFAULT_EXTERNAL_DNS_SERVER,
+    DEFAULT_EXTERNAL_DNS_TIMEOUT,
+    DnsLookupFn,
+    classify_domain,
+    parse_apache_vhosts,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -110,10 +118,11 @@ INTERNAL_NETS = (
 )
 
 def is_internal_ip(ip_str):
-    if ip_str in ("-", "localhost", "unknown", ""):
+    cleaned = str(ip_str or "").strip("\\x00 \\t\\r\\n")
+    if cleaned in ("-", "localhost", "unknown", ""):
         return True
     try:
-        addr = ipaddress.ip_address(ip_str.split("%")[0])
+        addr = ipaddress.ip_address(cleaned.split("%")[0])
         return any(addr in net for net in INTERNAL_NETS)
     except ValueError:
         return False
@@ -154,7 +163,7 @@ for fpath in sorted(glob.glob("/var/log/apache2/*access.log*")):
     try:
         with open_log(fpath) as f:
             for line in f:
-                m = APACHE_ACCESS_RE.match(line)
+                m = APACHE_ACCESS_RE.match(line.lstrip("\\x00"))
                 if not m:
                     continue
                 ip, dt_s, req, status, _, _, _ = m.groups()
@@ -171,7 +180,7 @@ for fpath in sorted(glob.glob("/var/log/apache2/*access.log*")):
                     access["ext_ips"][ip] += 1
                     if status in ("200", "201", "204", "206", "301", "302", "304"):
                         access["ext_2xx_3xx"][f"{status} {req}"] += 1
-                    else:
+                    elif status != "404":
                         access["ext_blocked"][f"{status} {req}"] += 1
                 if status.startswith("5"):
                     access["five_xx"].append(f"[{dt_s}] {ip} {req} -> {status}")
@@ -227,10 +236,11 @@ print(json.dumps({
 
 def is_internal_ip(ip_str: str) -> bool:
     """Check whether an IP belongs to LAN, WireGuard VPN, or loopback."""
-    if ip_str in ("-", "localhost", "unknown", ""):
+    cleaned = str(ip_str or "").strip("\x00 \t\r\n")
+    if cleaned in ("-", "localhost", "unknown", ""):
         return True
     try:
-        addr = ipaddress.ip_address(ip_str.split("%")[0])
+        addr = ipaddress.ip_address(cleaned.split("%")[0])
         return any(addr in net for net in INTERNAL_NETS)
     except ValueError:
         return False
@@ -297,7 +307,9 @@ def categorize_apache_error(line: str) -> Tuple[str, bool]:
     if "AH01630" in line or "AH01797" in line:
         return "AH01630/AH01797: Client denied by server configuration (403 ACL / Dotfile Blocked)", False
     if ("script" in line and "not found or unable to stat" in line) or "Primary script unknown" in line:
-        return "PHP Script Not Found Probe (wp-login / xmlrpc / phpinfo / etc.)", False
+        return "PHP Script Not Found Probe (404 — ignored)", True
+    if "AH00128" in line or "File does not exist:" in line:
+        return "AH00128: File Does Not Exist (404 — ignored)", True
     if "AH02032" in line:
         return "AH02032: TLS SNI / Host Header Mismatch (421)", False
     if "AH01114" in line or "AH00957" in line:
@@ -307,26 +319,43 @@ def categorize_apache_error(line: str) -> Tuple[str, bool]:
     return "Other Error / Notice", False
 
 
-def inspect_apache_vhosts(sites_dir: str = "/etc/apache2/sites-enabled") -> Dict[str, Dict[str, Any]]:
-    """Inspect enabled Apache VirtualHost configs for server names, ACLs, and CustomLog streams."""
+def inspect_apache_vhosts(
+    sites_dir: str = "/etc/apache2/sites-enabled",
+    *,
+    external_dns_enabled: bool = True,
+    external_dns_server: str = DEFAULT_EXTERNAL_DNS_SERVER,
+    external_dns_timeout: float = DEFAULT_EXTERNAL_DNS_TIMEOUT,
+    public_domains: Any = None,
+    internal_domains: Any = None,
+    dns_lookup_fn: Optional[DnsLookupFn] = None,
+) -> Dict[str, Dict[str, Any]]:
+    """Inspect enabled Apache VirtualHost configs for server names, root ACLs, DNS, and CustomLog streams."""
     vhost_meta: Dict[str, Dict[str, Any]] = {}
-    for conf_path in sorted(glob.glob(os.path.join(sites_dir, "*.conf"))):
-        try:
-            with open(conf_path, "r", errors="replace") as f:
-                content = f.read()
-        except Exception:
-            continue
-        server_names = re.findall(r"^\s*ServerName\s+(\S+)", content, re.MULTILINE)
-        custom_logs = re.findall(r"^\s*CustomLog\s+\S+/([^\s/]+?)\.log\b", content, re.MULTILINE)
-        has_require_ip = bool(re.search(r"^\s*Require\s+ip\s+", content, re.MULTILINE))
-        require_lines = re.findall(r"^\s*Require\s+ip\s+(.+)$", content, re.MULTILINE)
-        sname = server_names[0] if server_names else os.path.basename(conf_path)
-        for stream in custom_logs:
+    parsed_vhosts = parse_apache_vhosts(
+        sites_dir=sites_dir,
+        external_dns_enabled=external_dns_enabled,
+        external_dns_server=external_dns_server,
+        external_dns_timeout=external_dns_timeout,
+        public_domains=public_domains,
+        internal_domains=internal_domains,
+        dns_lookup_fn=dns_lookup_fn,
+    )
+    for vh in parsed_vhosts:
+        for log_name in vh.get("custom_logs", []):
+            stream = log_name.split(".log")[0]
+            if not stream:
+                continue
             vhost_meta[stream] = {
-                "server_name": sname,
-                "acl_restricted": has_require_ip,
-                "require_ip": require_lines[0].strip() if require_lines else "",
-                "conf_file": os.path.basename(conf_path),
+                "server_name": vh["server_name"],
+                "aliases": vh["aliases"],
+                "acl_restricted": vh["acl_restricted"],
+                "require_ip": vh["require_ip"],
+                "subpath_acl_restricted": vh["subpath_acl_restricted"],
+                "internal_only": vh["internal_only"],
+                "dns_status": vh["dns_status"],
+                "dns_records": vh["dns_records"],
+                "classification_reason": vh["classification_reason"],
+                "conf_file": vh["conf_file"],
             }
     return vhost_meta
 
@@ -505,13 +534,27 @@ def collect_local_data(
     simpletessera_log_dir: str = "/opt/SimpleTessera/logs",
     simpletessera_demo_log_dir: str = "/opt/SimpleTessera-Demo/logs",
     run_hardening_checks: bool = True,
+    external_dns_enabled: bool = True,
+    external_dns_server: str = DEFAULT_EXTERNAL_DNS_SERVER,
+    external_dns_timeout: float = DEFAULT_EXTERNAL_DNS_TIMEOUT,
+    public_domains: Any = None,
+    internal_domains: Any = None,
+    dns_lookup_fn: Optional[DnsLookupFn] = None,
 ) -> Dict[str, Any]:
     """Collect Apache HTTP(S), SimpleTessera, and hardening telemetry from the local host."""
     now = datetime.now()
     cutoff_recent = now - timedelta(hours=max(1, lookback_hours))
     cutoff_48h = now - timedelta(hours=48)
 
-    vhost_meta = inspect_apache_vhosts(sites_dir=sites_dir)
+    vhost_meta = inspect_apache_vhosts(
+        sites_dir=sites_dir,
+        external_dns_enabled=external_dns_enabled,
+        external_dns_server=external_dns_server,
+        external_dns_timeout=external_dns_timeout,
+        public_domains=public_domains,
+        internal_domains=internal_domains,
+        dns_lookup_fn=dns_lookup_fn,
+    )
     hardening = (
         check_hardening(log_root=simpletessera_log_dir)
         if run_hardening_checks
@@ -547,7 +590,7 @@ def collect_local_data(
             try:
                 with _open_log(fpath) as f:
                     for line in f:
-                        m = APACHE_ACCESS_RE.match(line)
+                        m = APACHE_ACCESS_RE.match(line.lstrip("\x00"))
                         if not m:
                             continue
                         legacy_summary["total"] += 1
@@ -560,7 +603,7 @@ def collect_local_data(
         try:
             with _open_log(fpath) as f:
                 for line in f:
-                    m = APACHE_ACCESS_RE.match(line)
+                    m = APACHE_ACCESS_RE.match(line.lstrip("\x00"))
                     if not m:
                         continue
                     ip, dt_s, req, status, _, _, _ = m.groups()
@@ -578,7 +621,7 @@ def collect_local_data(
 
                     if is_internal_ip(ip):
                         st["internal"] += 1
-                        if status.startswith(("4", "5")):
+                        if status.startswith(("4", "5")) and status != "404":
                             st["int_4xx_5xx"][f"{status} {method} {raw_path}"] += 1
                     else:
                         st["external"] += 1
@@ -598,7 +641,7 @@ def collect_local_data(
                                     st["recent_sensitive_openapi"].append(
                                         f"[{dt_s}] {ip} {status} {method} {raw_path}"
                                     )
-                        else:
+                        elif status != "404":
                             st["ext_blocked_probes"][f"{status} {method} {raw_path}"] += 1
 
                     if status.startswith("5"):
@@ -617,9 +660,24 @@ def collect_local_data(
         if not meta:
             meta = vhost_meta.get(f"{base_stream}_ssl_access") or vhost_meta.get(f"{base_stream}_access") or {}
 
-        is_internal_only = bool(
-            meta.get("acl_restricted") or ".home." in meta.get("server_name", "")
-        )
+        if "internal_only" in meta:
+            is_internal_only = bool(meta["internal_only"])
+            classification_reason = str(meta.get("classification_reason", ""))
+            dns_status = str(meta.get("dns_status", "skipped"))
+        else:
+            fallback_cls = classify_domain(
+                meta.get("server_name", base_stream),
+                acl_restricted=bool(meta.get("acl_restricted")),
+                external_dns_enabled=external_dns_enabled,
+                external_dns_server=external_dns_server,
+                external_dns_timeout=external_dns_timeout,
+                public_domains=public_domains,
+                internal_domains=internal_domains,
+                dns_lookup_fn=dns_lookup_fn,
+            )
+            is_internal_only = bool(fallback_cls["internal_only"])
+            classification_reason = str(fallback_cls["reason"])
+            dns_status = str(fallback_cls["dns_status"])
         verdict = "CLEAN"
         reason = "No unauthorized traffic"
         if is_internal_only and st["external"] > 0:
@@ -641,6 +699,8 @@ def collect_local_data(
                 "stream": stream,
                 "server_name": meta.get("server_name", base_stream),
                 "internal_only": is_internal_only,
+                "dns_status": dns_status,
+                "classification_reason": classification_reason,
                 "total": st["total"],
                 "internal": st["internal"],
                 "external": st["external"],
@@ -839,7 +899,7 @@ def collect_core_logs(
         try:
             with open(access_path, "r", errors="replace") as f:
                 for line in f:
-                    stripped = SYSLOG_APACHE_PREFIX_RE.sub("", line.strip())
+                    stripped = SYSLOG_APACHE_PREFIX_RE.sub("", line.lstrip("\x00").strip())
                     m = APACHE_ACCESS_RE.match(stripped)
                     if not m:
                         continue
@@ -860,7 +920,7 @@ def collect_core_logs(
                         ext_ips[ip] += 1
                         if status in ("200", "201", "204", "206", "301", "302", "304"):
                             ext_2xx_3xx[f"{status} {req}"] += 1
-                        else:
+                        elif status != "404":
                             ext_blocked[f"{status} {req}"] += 1
                     if status.startswith("5"):
                         access_summary["five_xx_count"] += 1
@@ -1319,7 +1379,13 @@ def render_html_report(
     # Apache Access VHost rows
     vhost_rows = []
     for vh in all_vhosts:
-        scope_badge = _badge_html("INTERNAL", "blue") if vh["internal_only"] else _badge_html("PUBLIC", "gray")
+        cls_reason = str(vh.get("classification_reason") or "")
+        raw_badge = _badge_html("INTERNAL", "blue") if vh["internal_only"] else _badge_html("PUBLIC", "gray")
+        scope_badge = (
+            f"<span title='{html.escape(cls_reason)}'>{raw_badge}</span>"
+            if cls_reason
+            else raw_badge
+        )
         verdict_tone = "green" if vh["verdict"] == "CLEAN" else "red"
         ext_paths_str = _format_counter_compact(vh.get("top_ext_2xx_3xx", []), limit=5)
         blocked_str = _format_counter_compact(vh.get("top_ext_blocked", []), limit=5)
@@ -1657,6 +1723,87 @@ def build_plain_text_summary(
     return "\n".join(lines)
 
 
+_PRINT_PDF_CSS = (
+    "<style>"
+    "@page { size: A4 landscape; margin: 10mm; }"
+    "body { -webkit-print-color-adjust: exact; print-color-adjust: exact; }"
+    "table { page-break-inside: auto; }"
+    "tr { page-break-inside: avoid; }"
+    "</style>"
+)
+
+
+def render_pdf_from_html(
+    html_content: str,
+    pdf_path: str,
+    timeout: int = 60,
+) -> Tuple[bool, str]:
+    """Render an HTML security report to a landscape A4 PDF via WeasyPrint or wkhtmltopdf.
+
+    Returns (success, error_message).
+    """
+    if "</head>" in html_content:
+        styled_html = html_content.replace("</head>", f"{_PRINT_PDF_CSS}</head>", 1)
+    else:
+        styled_html = f"{_PRINT_PDF_CSS}{html_content}"
+
+    tmp_html_path = ""
+    try:
+        with tempfile.NamedTemporaryFile(
+            "w", suffix=".html", encoding="utf-8", delete=False
+        ) as tmp_f:
+            tmp_f.write(styled_html)
+            tmp_html_path = tmp_f.name
+
+        weasy_bin = shutil.which("weasyprint")
+        if weasy_bin:
+            proc = subprocess.run(
+                [weasy_bin, tmp_html_path, pdf_path],
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+            )
+            if proc.returncode == 0 and os.path.isfile(pdf_path) and os.path.getsize(pdf_path) > 100:
+                return True, ""
+            err_detail = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()
+            return False, f"weasyprint failed: {err_detail[:240]}"
+
+        try:
+            import weasyprint  # type: ignore
+
+            weasyprint.HTML(filename=tmp_html_path).write_pdf(pdf_path)
+            if os.path.isfile(pdf_path) and os.path.getsize(pdf_path) > 100:
+                return True, ""
+            return False, "weasyprint Python API produced empty PDF"
+        except ImportError:
+            pass
+        except Exception as exc:
+            return False, f"weasyprint Python API error: {exc}"
+
+        wk_bin = shutil.which("wkhtmltopdf")
+        if wk_bin:
+            proc = subprocess.run(
+                [wk_bin, "--quiet", "--orientation", "Landscape", "--page-size", "A4", tmp_html_path, pdf_path],
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+            )
+            if proc.returncode == 0 and os.path.isfile(pdf_path) and os.path.getsize(pdf_path) > 100:
+                return True, ""
+            err_detail = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()
+            return False, f"wkhtmltopdf failed: {err_detail[:240]}"
+
+        return False, "No HTML-to-PDF renderer installed (install weasyprint or wkhtmltopdf)"
+    except Exception as exc:
+        return False, f"PDF render error: {exc}"
+    finally:
+        if tmp_html_path and os.path.exists(tmp_html_path):
+            try:
+                os.unlink(tmp_html_path)
+            except OSError:
+                pass
+
+
 def send_email_report(
     smtp_host: str,
     smtp_port: int,
@@ -1774,6 +1921,12 @@ class SecurityReportFeature(BaseFeature):
                     old_file.unlink()
                 except OSError:
                     pass
+                old_pdf = old_file.with_suffix(".pdf")
+                if old_pdf.is_file():
+                    try:
+                        old_pdf.unlink()
+                    except OSError:
+                        pass
 
         return filename, snapshot_path
 
@@ -1794,6 +1947,11 @@ class SecurityReportFeature(BaseFeature):
         core_host = str(cfg.get("core_host", "192.168.1.3")).strip()
         core_via_ssh = cfg.get_bool("core_collect_via_ssh", True)
         syslog_dir = str(cfg.get("syslog_dir", "/storage/files/Servers/syslog")).strip()
+        ext_dns_enabled = cfg.get_bool("external_dns_enabled", True)
+        ext_dns_server = str(cfg.get("external_dns_server", DEFAULT_EXTERNAL_DNS_SERVER)).strip() or DEFAULT_EXTERNAL_DNS_SERVER
+        ext_dns_timeout = cfg.get_float("external_dns_timeout", DEFAULT_EXTERNAL_DNS_TIMEOUT)
+        public_domains = cfg.get("public_domains", "")
+        internal_domains = cfg.get("internal_domains", "")
 
         data = collect_local_data(
             include_legacy_2024=include_legacy,
@@ -1804,6 +1962,11 @@ class SecurityReportFeature(BaseFeature):
             simpletessera_log_dir=simpletessera_log_dir,
             simpletessera_demo_log_dir=simpletessera_demo_log_dir,
             run_hardening_checks=run_hardening_checks,
+            external_dns_enabled=ext_dns_enabled,
+            external_dns_server=ext_dns_server,
+            external_dns_timeout=ext_dns_timeout,
+            public_domains=public_domains,
+            internal_domains=internal_domains,
         )
         core_data = collect_core_logs(
             syslog_dir=syslog_dir,
@@ -1940,22 +2103,69 @@ class SecurityReportFeature(BaseFeature):
 
         notify_tg = self.feature_config.get_bool("notify_telegram_on_alert", True)
         status = entry["status"]
-        should_tg = notify_tg and (status in ("WARNING", "ALERT") or self.feature_config.notify_mode == "periodic")
-        if should_tg and self.notifier:
+        should_tg_text = notify_tg and (status in ("WARNING", "ALERT") or self.feature_config.notify_mode == "periodic")
+
+        pdf_enabled = self.feature_config.get_bool("telegram_pdf_enabled", True)
+        pdf_mode = str(self.feature_config.get("telegram_pdf_mode", "always")).strip().lower()
+        should_tg_pdf = pdf_enabled and (
+            pdf_mode == "always" or (pdf_mode == "on_alert" and status in ("WARNING", "ALERT"))
+        )
+
+        findings_lines = "\n".join(f"• {html.escape(f)}" for f in entry["findings"][:6])
+        email_note = (
+            f"\n📧 Email sent to <code>{html.escape(str(self.feature_config.get('email_to', '')))}</code>"
+            if entry["email_sent"]
+            else (f"\n⚠️ Email failed: {html.escape(entry['email_error'])}" if entry["email_error"] else "")
+        )
+        findings_section = f"\n\n<b>Findings:</b>\n{findings_lines}" if findings_lines else ""
+        msg = (
+            f"🛡️ <b>Security Report: {status}</b>\n"
+            f"• Endpoints: {entry['metrics']['endpoints_passed']}/{entry['metrics']['endpoints_total']} PASS\n"
+            f"• External HTTP(S): {entry['metrics']['external_requests']:,} "
+            f"(+{entry['trends']['new_external_ip_count']} new IPs)"
+            f"{findings_section}{email_note}"
+        )
+
+        pdf_sent = False
+        pdf_error = ""
+        if should_tg_pdf and self.notifier:
+            snapshot_path = Path(result["snapshot_path"])
+            pdf_path = snapshot_path.with_suffix(".pdf")
+            try:
+                html_content = snapshot_path.read_text(encoding="utf-8")
+                ok, err = await asyncio.to_thread(render_pdf_from_html, html_content, str(pdf_path))
+                if ok:
+                    latest_pdf = snapshot_path.parent / "latest.pdf"
+                    tmp_pdf = snapshot_path.parent / f".latest_{os.getpid()}.pdf.tmp"
+                    try:
+                        shutil.copy2(pdf_path, tmp_pdf)
+                        os.replace(tmp_pdf, latest_pdf)
+                    except OSError:
+                        if tmp_pdf.exists():
+                            try:
+                                tmp_pdf.unlink()
+                            except OSError:
+                                pass
+                    pdf_sent = await self.notifier.send_document(
+                        str(pdf_path),
+                        caption=msg,
+                        filename=pdf_path.name,
+                    )
+                    if not pdf_sent:
+                        pdf_error = "Telegram send_document returned False"
+                else:
+                    pdf_error = err
+                    logger.warning("Security report PDF render failed: %s", err)
+            except Exception as exc:
+                pdf_error = str(exc)
+                logger.warning("Security report PDF delivery failed: %s", exc)
+
+        entry["pdf_sent"] = pdf_sent
+        entry["pdf_error"] = pdf_error
+
+        # Fall back to text-only alert if PDF was not sent
+        if not pdf_sent and should_tg_text and self.notifier:
             level = "ERROR" if status == "ALERT" else ("WARNING" if status == "WARNING" else "INFO")
-            findings_lines = "\n".join(f"• {html.escape(f)}" for f in entry["findings"][:6])
-            email_note = (
-                f"\n📧 Email sent to <code>{html.escape(str(self.feature_config.get('email_to', '')))}</code>"
-                if entry["email_sent"]
-                else (f"\n⚠️ Email failed: {html.escape(entry['email_error'])}" if entry["email_error"] else "")
-            )
-            msg = (
-                f"🛡️ <b>Security Report: {status}</b>\n"
-                f"• Endpoints: {entry['metrics']['endpoints_passed']}/{entry['metrics']['endpoints_total']} PASS\n"
-                f"• External HTTP(S): {entry['metrics']['external_requests']:,} "
-                f"(+{entry['trends']['new_external_ip_count']} new IPs)\n\n"
-                f"<b>Findings:</b>\n{findings_lines}{email_note}"
-            )
             await self.notifier.notify(
                 category=self.name,
                 title=f"Security Report ({status})",
@@ -1973,8 +2183,22 @@ class SecurityReportFeature(BaseFeature):
     ) -> List[Dict[str, Any]]:
         """Incrementally read newly appended log lines using persistent inode+offset cursors."""
         cursors = self.state.get_security_log_cursors()
-        vhost_meta = inspect_apache_vhosts(sites_dir=sites_dir)
-        burst_threshold = max(5, self.feature_config.get_int("realtime_burst_threshold", 50))
+        cfg = self.feature_config
+        ext_dns_enabled = cfg.get_bool("external_dns_enabled", True)
+        ext_dns_server = str(cfg.get("external_dns_server", DEFAULT_EXTERNAL_DNS_SERVER)).strip() or DEFAULT_EXTERNAL_DNS_SERVER
+        ext_dns_timeout = cfg.get_float("external_dns_timeout", DEFAULT_EXTERNAL_DNS_TIMEOUT)
+        public_domains = cfg.get("public_domains", "")
+        internal_domains = cfg.get("internal_domains", "")
+        vhost_meta = inspect_apache_vhosts(
+            sites_dir=sites_dir,
+            external_dns_enabled=ext_dns_enabled,
+            external_dns_server=ext_dns_server,
+            external_dns_timeout=ext_dns_timeout,
+            public_domains=public_domains,
+            internal_domains=internal_domains,
+        )
+        burst_threshold = max(5, cfg.get_int("realtime_burst_threshold", 50))
+        ignore_404_alerts = cfg.get_bool("ignore_404_alerts", True)
         alerts: List[Dict[str, Any]] = []
         burst_counts: Counter = Counter()
         burst_vhosts: Dict[str, Counter] = defaultdict(Counter)
@@ -2019,10 +2243,23 @@ class SecurityReportFeature(BaseFeature):
             base_stream = stream.replace("_ssl_access", "").replace("_access", "")
             if not meta:
                 meta = vhost_meta.get(f"{base_stream}_ssl_access") or vhost_meta.get(f"{base_stream}_access") or {}
-            is_internal_only = bool(meta.get("acl_restricted") or ".home." in meta.get("server_name", ""))
+            if "internal_only" in meta:
+                is_internal_only = bool(meta["internal_only"])
+            else:
+                is_internal_only = bool(
+                    classify_domain(
+                        meta.get("server_name", base_stream),
+                        acl_restricted=bool(meta.get("acl_restricted")),
+                        external_dns_enabled=ext_dns_enabled,
+                        external_dns_server=ext_dns_server,
+                        external_dns_timeout=ext_dns_timeout,
+                        public_domains=public_domains,
+                        internal_domains=internal_domains,
+                    )["internal_only"]
+                )
 
             for line in read_new_lines(fpath):
-                m = APACHE_ACCESS_RE.match(line)
+                m = APACHE_ACCESS_RE.match(line.lstrip("\x00"))
                 if not m:
                     continue
                 ip, _, req, status, _, _, _ = m.groups()
@@ -2055,7 +2292,7 @@ class SecurityReportFeature(BaseFeature):
                             "level": "ERROR",
                         }
                     )
-                if status.startswith(("4", "5")):
+                if status.startswith(("4", "5")) and not (ignore_404_alerts and status == "404"):
                     burst_counts[ip] += 1
                     vhost_label = str(meta.get("server_name") or stream)
                     burst_vhosts[ip][vhost_label] += 1

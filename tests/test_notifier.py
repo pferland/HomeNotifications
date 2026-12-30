@@ -106,3 +106,42 @@ async def test_telegram_pause_and_disable(mock_app_setup):
     assert sent is False
     mock_bot.send_message.assert_not_called()
 
+
+
+@pytest.mark.asyncio
+async def test_notifier_send_document_and_pause_disable(tmp_path):
+    mock_bot = MagicMock()
+    mock_bot.send_document = AsyncMock(return_value=True)
+
+    config = AppConfig(
+        base_dir=tmp_path,
+        telegram=TelegramConfig(bot_token="123:ABC", chat_id=987654321),
+        system=SystemConfig(),
+        features={},
+        devices={},
+    )
+    state = StateManager(tmp_path / "state.json")
+    dispatcher = NotificationDispatcher(mock_bot, config, state)
+
+    pdf_file = tmp_path / "report.pdf"
+    pdf_file.write_bytes(b"%PDF-1.4\n" + b"0" * 200)
+
+    # Normal send_document succeeds
+    ok = await dispatcher.send_document(str(pdf_file), caption="<b>Security Report</b>", filename="report.pdf")
+    assert ok is True
+    mock_bot.send_document.assert_called_once()
+    call_kw = mock_bot.send_document.call_args.kwargs
+    assert call_kw["chat_id"] == 987654321
+    assert call_kw["caption"] == "<b>Security Report</b>"
+
+    # Paused -> suppressed
+    mock_bot.send_document.reset_mock()
+    dispatcher.pause(300)
+    assert await dispatcher.send_document(str(pdf_file), caption="test") is False
+    mock_bot.send_document.assert_not_called()
+
+    # Globally disabled -> suppressed
+    dispatcher.resume()
+    dispatcher.config.telegram.enabled = False
+    assert await dispatcher.send_document(str(pdf_file), caption="test") is False
+    mock_bot.send_document.assert_not_called()

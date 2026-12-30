@@ -22,6 +22,15 @@ import time
 from typing import Any, Dict, List, Optional, Set, Tuple
 import urllib.parse
 
+from home_notifications.features.vhost_classifier import (
+    DEFAULT_EXTERNAL_DNS_SERVER,
+    DEFAULT_EXTERNAL_DNS_TIMEOUT,
+    DnsLookupFn,
+    classify_domain,
+    normalize_domain,
+    parse_apache_vhosts,
+)
+
 logger = logging.getLogger(__name__)
 
 BAN_CATEGORIES: Set[str] = {
@@ -596,59 +605,73 @@ def parse_ban_payload(payload: Dict[str, Any], source_ip: str = "") -> Dict[str,
     }
 
 
-def build_apache_vhost_map(sites_dir: str = "/etc/apache2/sites-enabled") -> Dict[str, Any]:
-    """Parse enabled Apache VirtualHost configs to map log filenames and DocumentRoots to ServerNames."""
+def build_apache_vhost_map(
+    sites_dir: str = "/etc/apache2/sites-enabled",
+    *,
+    external_dns_enabled: bool = True,
+    external_dns_server: str = DEFAULT_EXTERNAL_DNS_SERVER,
+    external_dns_timeout: float = DEFAULT_EXTERNAL_DNS_TIMEOUT,
+    public_domains: Any = None,
+    internal_domains: Any = None,
+    dns_lookup_fn: Optional[DnsLookupFn] = None,
+) -> Dict[str, Any]:
+    """Parse enabled Apache VirtualHost configs to map log filenames, DocumentRoots, and hostnames."""
     log_to_vhost: Dict[str, Dict[str, Any]] = {}
     docroot_to_vhost: Dict[str, Dict[str, Any]] = {}
+    name_to_vhost: Dict[str, Dict[str, Any]] = {}
     if not sites_dir or not os.path.isdir(sites_dir):
-        return {"log_to_vhost": log_to_vhost, "docroot_to_vhost": docroot_to_vhost}
+        return {
+            "log_to_vhost": log_to_vhost,
+            "docroot_to_vhost": docroot_to_vhost,
+            "name_to_vhost": name_to_vhost,
+        }
 
     generic_docroots = {"/var/www/html", "/var/www", "/"}
+    parsed_vhosts = parse_apache_vhosts(
+        sites_dir=sites_dir,
+        external_dns_enabled=external_dns_enabled,
+        external_dns_server=external_dns_server,
+        external_dns_timeout=external_dns_timeout,
+        public_domains=public_domains,
+        internal_domains=internal_domains,
+        dns_lookup_fn=dns_lookup_fn,
+    )
 
-    for conf_path in sorted(glob.glob(os.path.join(sites_dir, "*.conf"))):
-        try:
-            with open(conf_path, "r", errors="replace") as f:
-                content = f.read()
-        except OSError:
+    for vh in parsed_vhosts:
+        sname = vh.get("server_name", "")
+        if not sname or sname == vh.get("conf_file"):
             continue
+        docroot = vh.get("docroot", "")
+        meta = {
+            "server_name": sname,
+            "aliases": vh.get("aliases", []),
+            "docroot": docroot,
+            "internal_only": bool(vh.get("internal_only", False)),
+            "acl_restricted": bool(vh.get("acl_restricted", False)),
+            "dns_status": vh.get("dns_status", "skipped"),
+            "classification_reason": vh.get("classification_reason", ""),
+            "backends": vh.get("backends", []),
+            "conf_file": vh.get("conf_file", ""),
+        }
+        for log_name in list(vh.get("custom_logs", [])) + list(vh.get("error_logs", [])):
+            clean_name = log_name.strip()
+            if clean_name:
+                log_to_vhost[clean_name] = meta
+        if docroot and docroot not in generic_docroots:
+            docroot_to_vhost[docroot] = meta
+        norm_sname = normalize_domain(sname)
+        if norm_sname:
+            name_to_vhost[norm_sname] = meta
+        for alias in vh.get("aliases", []):
+            norm_alias = normalize_domain(alias)
+            if norm_alias and "*" not in norm_alias:
+                name_to_vhost[norm_alias] = meta
 
-        blocks = re.findall(r"<VirtualHost\b[^>]*>(.*?)</VirtualHost>", content, re.DOTALL | re.IGNORECASE)
-        if not blocks:
-            blocks = [content]
-
-        for block in blocks:
-            snames = re.findall(r"^\s*ServerName\s+(\S+)", block, re.MULTILINE)
-            if not snames:
-                continue
-            sname = snames[0].strip()
-            aliases = []
-            for line in re.findall(r"^\s*ServerAlias\s+(.+)$", block, re.MULTILINE):
-                aliases.extend(line.split())
-            docroots = re.findall(r"^\s*DocumentRoot\s+(\S+)", block, re.MULTILINE)
-            docroot = docroots[0].strip().rstrip("/") if docroots else ""
-            has_require_ip = bool(re.search(r"^\s*Require\s+ip\s+", block, re.MULTILINE))
-            internal_only = has_require_ip or ".home." in sname.lower()
-
-            custom_logs = re.findall(r"^\s*CustomLog\s+\S+/([^\s/]+?)(?:\s|$)", block, re.MULTILINE)
-            error_logs = re.findall(r"^\s*ErrorLog\s+\S+/([^\s/]+?)(?:\s|$)", block, re.MULTILINE)
-            backends = re.findall(r"^\s*ProxyPass\s+\S+\s+(\S+)", block, re.MULTILINE)
-
-            meta = {
-                "server_name": sname,
-                "aliases": aliases,
-                "docroot": docroot,
-                "internal_only": internal_only,
-                "backends": backends,
-                "conf_file": os.path.basename(conf_path),
-            }
-            for log_name in custom_logs + error_logs:
-                clean_name = log_name.strip()
-                if clean_name:
-                    log_to_vhost[clean_name] = meta
-            if docroot and docroot not in generic_docroots:
-                docroot_to_vhost[docroot] = meta
-
-    return {"log_to_vhost": log_to_vhost, "docroot_to_vhost": docroot_to_vhost}
+    return {
+        "log_to_vhost": log_to_vhost,
+        "docroot_to_vhost": docroot_to_vhost,
+        "name_to_vhost": name_to_vhost,
+    }
 
 
 def _tail_read_lines(path: str, max_bytes: int = 262144) -> List[str]:
@@ -980,9 +1003,17 @@ def analyze_evidence(
     parsed: Dict[str, Any],
     local_enrichment: Dict[str, Any],
     vhost_map: Dict[str, Any],
+    *,
+    external_dns_enabled: bool = True,
+    external_dns_server: str = DEFAULT_EXTERNAL_DNS_SERVER,
+    external_dns_timeout: float = DEFAULT_EXTERNAL_DNS_TIMEOUT,
+    public_domains: Any = None,
+    internal_domains: Any = None,
+    dns_lookup_fn: Optional[DnsLookupFn] = None,
 ) -> Dict[str, Any]:
     """Parse raw match/log lines to extract paths, users, UAs, vhosts, codes, and attack types."""
     docroot_to_vhost = vhost_map.get("docroot_to_vhost", {})
+    name_to_vhost = vhost_map.get("name_to_vhost", {})
     vhosts: List[str] = list(local_enrichment.get("vhosts") or parsed.get("vhosts") or [])
     internal_only_targeted = bool(local_enrichment.get("internal_only_targeted", False))
 
@@ -1140,10 +1171,27 @@ def analyze_evidence(
             if len(evidence_samples) < 5:
                 evidence_samples.append(line[:160])
 
-    # Check if any vhost itself is internal-only
+    # Check if any vhost itself is internal-only (via parsed Apache vhost map or external DNS)
     for vh in vhosts:
-        if ".home." in vh.lower():
-            internal_only_targeted = True
+        norm_vh = normalize_domain(vh)
+        if not norm_vh:
+            continue
+        matched_meta = name_to_vhost.get(norm_vh)
+        if matched_meta is not None:
+            if matched_meta.get("internal_only"):
+                internal_only_targeted = True
+        else:
+            cls = classify_domain(
+                norm_vh,
+                external_dns_enabled=external_dns_enabled,
+                external_dns_server=external_dns_server,
+                external_dns_timeout=external_dns_timeout,
+                public_domains=public_domains,
+                internal_domains=internal_domains,
+                dns_lookup_fn=dns_lookup_fn,
+            )
+            if cls.get("internal_only"):
+                internal_only_targeted = True
 
     paths_joined = "\n".join(path_counts.keys())
     raw_joined = "\n".join(all_lines[:30]) + "\n" + parsed.get("raw_message", "")
@@ -1159,7 +1207,7 @@ def analyze_evidence(
         internal_only_targeted=internal_only_targeted,
     )
 
-    return {
+    analyzed_dict: Dict[str, Any] = {
         **parsed,
         "vhosts": vhosts,
         "internal_only_targeted": internal_only_targeted,
@@ -1175,6 +1223,47 @@ def analyze_evidence(
         "evidence_samples": evidence_samples[:5],
         "prior_jails": prior_jails.most_common(8),
     }
+    analyzed_dict["is_404_only"] = _is_404_only_ban(analyzed_dict)
+    return analyzed_dict
+
+
+_NON_SUPPRESSIBLE_JAIL_TOKENS = (
+    "ssh",
+    "recidive",
+    "auth",
+    "overflow",
+    "badbot",
+    "lockout",
+    "pam",
+    "postfix",
+    "dovecot",
+    "modsec",
+    "waf",
+)
+
+
+def _is_404_only_ban(analyzed: Dict[str, Any]) -> bool:
+    """Return True if a ban event consists solely of HTTP 404 requests on public vhosts."""
+    if analyzed.get("internal_only_targeted"):
+        return False
+    if analyzed.get("sensitive_2xx_hits"):
+        return False
+
+    jail_l = str(analyzed.get("jail") or "").strip().lower()
+    service_l = str(analyzed.get("service") or "").strip().lower()
+    if any(tok in jail_l or tok in service_l for tok in _NON_SUPPRESSIBLE_JAIL_TOKENS):
+        return False
+
+    # Any non-404 Apache/HTTP error code (e.g., 403 AH01630, 400 AH10244) is actionable
+    for code in analyzed.get("error_codes") or []:
+        if str(code).strip().upper() != "AH00128":
+            return False
+
+    targeted_paths = analyzed.get("targeted_paths") or []
+    if not targeted_paths:
+        return False
+
+    return all(str(path_label).rstrip().endswith("(404)") for path_label, _ in targeted_paths)
 
 
 async def lookup_rdns_async(ip: str, timeout: float = 1.0) -> Optional[str]:
@@ -1407,12 +1496,26 @@ async def enrich_and_format_ban_webhook(
     sites_dir: str = "/etc/apache2/sites-enabled",
     apache_log_dir: str = "/var/log/apache2",
     auth_log_path: str = "/var/log/auth.log",
+    external_dns_enabled: bool = True,
+    external_dns_server: str = DEFAULT_EXTERNAL_DNS_SERVER,
+    external_dns_timeout: float = DEFAULT_EXTERNAL_DNS_TIMEOUT,
+    public_domains: Any = None,
+    internal_domains: Any = None,
+    dns_lookup_fn: Optional[DnsLookupFn] = None,
 ) -> Tuple[str, str, str, Dict[str, Any]]:
     """Enrich a ban/unban webhook payload and return (title, html_message, level, ban_details)."""
     parsed = parse_ban_payload(payload, source_ip=source_ip)
 
-    def _do_local_enrichment() -> Tuple[Dict[str, Any], Dict[str, Any]]:
-        vmap = build_apache_vhost_map(sites_dir=sites_dir)
+    def _do_local_enrichment_and_analysis() -> Dict[str, Any]:
+        vmap = build_apache_vhost_map(
+            sites_dir=sites_dir,
+            external_dns_enabled=external_dns_enabled,
+            external_dns_server=external_dns_server,
+            external_dns_timeout=external_dns_timeout,
+            public_domains=public_domains,
+            internal_domains=internal_domains,
+            dns_lookup_fn=dns_lookup_fn,
+        )
         if local_log_enrichment:
             loc = enrich_from_local_logs(
                 parsed,
@@ -1429,10 +1532,19 @@ async def enrich_and_format_ban_webhook(
                 "recent_hits_count": 0,
                 "matched_log_files": [],
             }
-        return vmap, loc
+        return analyze_evidence(
+            parsed,
+            loc,
+            vmap,
+            external_dns_enabled=external_dns_enabled,
+            external_dns_server=external_dns_server,
+            external_dns_timeout=external_dns_timeout,
+            public_domains=public_domains,
+            internal_domains=internal_domains,
+            dns_lookup_fn=dns_lookup_fn,
+        )
 
-    vhost_map, local_enrichment = await asyncio.to_thread(_do_local_enrichment)
-    analyzed = analyze_evidence(parsed, local_enrichment, vhost_map)
+    analyzed = await asyncio.to_thread(_do_local_enrichment_and_analysis)
 
     if rdns_lookup and analyzed.get("ip"):
         analyzed["rdns"] = await lookup_rdns_async(analyzed["ip"], timeout=1.0)
@@ -1460,6 +1572,7 @@ async def enrich_and_format_ban_webhook(
         "recent_hits_count": analyzed.get("recent_hits_count"),
         "vhosts": analyzed.get("vhosts"),
         "internal_only_targeted": analyzed.get("internal_only_targeted"),
+        "is_404_only": bool(analyzed.get("is_404_only", False)),
         "attack_types": analyzed.get("attack_types"),
         "targeted_paths": analyzed.get("targeted_paths"),
         "targeted_users": analyzed.get("targeted_users"),

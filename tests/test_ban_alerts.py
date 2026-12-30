@@ -532,7 +532,7 @@ async def test_non_ban_webhook_passes_through_and_aiohttp_integration(tmp_path: 
     assert data_normal["entry"]["title"] == "Front Door"
     assert "ban_details" not in data_normal["entry"]
 
-    # Rich Fail2Ban webhook
+    # Rich Fail2Ban webhook (non-404 403 hit -> dispatched to Telegram)
     resp_ban = await client.post(
         "/api/webhook/notify",
         headers={"X-Webhook-Token": "homenotify-secret-key"},
@@ -547,23 +547,51 @@ async def test_non_ban_webhook_passes_through_and_aiohttp_integration(tmp_path: 
             "failures": 3,
             "log_files": ["/var/log/apache2/www_randomintervals_ssl_access.log"],
             "matches": [
-                f'93.123.109.55 - - [{acc_dt}] "GET /.env HTTP/1.1" 404 637 "-" "Mozilla/5.0"'
+                f'93.123.109.55 - - [{acc_dt}] "GET /.env HTTP/1.1" 403 637 "-" "Mozilla/5.0"'
             ],
         },
     )
     assert resp_ban.status == 200
     data_ban = await resp_ban.json()
     assert data_ban["success"] is True
+    assert data_ban["dispatched"] is True
     assert data_ban["entry"]["ban_details"]["service"] == "Apache HTTP(S)"
     assert "www.randomintervals.com" in data_ban["entry"]["ban_details"]["vhosts"]
 
+    # 404-only Fail2Ban webhook -> logged to state, suppressed from Telegram
+    resp_404 = await client.post(
+        "/api/webhook/notify",
+        headers={"X-Webhook-Token": "homenotify-secret-key"},
+        json={
+            "app": "fail2ban",
+            "category": "fail2ban",
+            "action": "ban",
+            "jail": "apache-noscript",
+            "ip": "93.123.109.56",
+            "host": "localhost",
+            "bantime": 21600,
+            "failures": 5,
+            "log_files": ["/var/log/apache2/www_randomintervals_ssl_access.log"],
+            "matches": [
+                f'93.123.109.56 - - [{acc_dt}] "GET /wp-login.php HTTP/1.1" 404 637 "-" "Mozilla/5.0"'
+            ],
+        },
+    )
+    assert resp_404.status == 200
+    data_404 = await resp_404.json()
+    assert data_404["success"] is True
+    assert data_404["dispatched"] is False
+    assert data_404["suppressed"] is True
+    assert data_404["entry"]["ban_details"]["is_404_only"] is True
+
     logs = state.get_webhook_logs()
-    assert len(logs) == 2
+    assert len(logs) == 3
     assert "ban_details" in logs[1]
+    assert logs[2].get("suppressed") is True
     assert mock_bot.send_message.call_count == 2
     sent_text = mock_bot.send_message.call_args_list[1][1]["text"]
     assert "Apache HTTP(S)" in sent_text
-    assert "GET /.env (404)" in sent_text
+    assert "GET /.env (403)" in sent_text
 
 
 def test_fail2ban_action_and_cli_scripts():
@@ -699,11 +727,12 @@ def test_security_report_realtime_burst_includes_vhost_and_paths(tmp_path: Path)
         sites_dir=str(sites_dir),
     ) == []
 
-    # Append 6 404 probes
+    # Append 6 404 probes (must NOT trigger burst alert) + 6 403 probes (MUST trigger)
     acc_dt = _apache_access_dt_now()
     with acc_log.open("a", encoding="utf-8") as f:
         for p in ("/.env", "/.env", "/wp-login.php", "/.aws/credentials", "/phpinfo.php", "/admin"):
-            f.write(f'93.123.109.55 - - [{acc_dt}] "GET {p} HTTP/1.1" 404 512 "-" "ProbeUA"\n')
+            f.write(f'93.123.109.54 - - [{acc_dt}] "GET {p} HTTP/1.1" 404 512 "-" "ProbeUA"\n')
+            f.write(f'93.123.109.55 - - [{acc_dt}] "GET {p} HTTP/1.1" 403 512 "-" "ProbeUA"\n')
 
     alerts = sec._scan_realtime_sync(
         apache_log_dir=str(log_dir),
@@ -712,10 +741,11 @@ def test_security_report_realtime_burst_includes_vhost_and_paths(tmp_path: Path)
     )
     burst_alerts = [a for a in alerts if a["cooldown_key"].startswith("sec_rt_burst_")]
     assert len(burst_alerts) == 1
+    assert burst_alerts[0]["cooldown_key"] == "sec_rt_burst_93.123.109.55"
     msg = burst_alerts[0]["message"]
     assert "www.randomintervals.com" in msg
-    assert "GET /.env (404)" in msg
-    assert "GET /wp-login.php (404)" in msg
+    assert "GET /.env (403)" in msg
+    assert "GET /wp-login.php (403)" in msg
 
 
 @pytest.mark.asyncio
@@ -789,3 +819,83 @@ async def test_recidive_permaban_alert():
     assert "Prior Offending Jails:" in msg
     assert "<code>apache-sensitive-probes</code> (3)" in msg
     assert "<code>apache-noscript</code> (2)" in msg
+
+
+@pytest.mark.asyncio
+async def test_ban_alert_public_vhost_with_subpath_require_ip_not_escalated(tmp_path: Path):
+    """Public vhost with <Location /admin> Require ip must NOT trigger internal-only escalation."""
+    sites_dir = tmp_path / "sites"
+    log_dir = tmp_path / "apache2"
+    sites_dir.mkdir()
+    log_dir.mkdir()
+
+    (sites_dir / "010-public.conf").write_text(
+        "<VirtualHost *:443>\n"
+        "  ServerName orders.platteclovepork.com\n"
+        "  DocumentRoot /var/www/orders\n"
+        "  <Directory /var/www/orders>\n"
+        "    Require all granted\n"
+        "  </Directory>\n"
+        "  <Location /admin>\n"
+        "    Require ip 192.168.0.0/16\n"
+        "  </Location>\n"
+        "  CustomLog /var/log/apache2/orders_ssl_access.log combined\n"
+        "</VirtualHost>\n",
+        encoding="utf-8",
+    )
+
+    acc_dt = _apache_access_dt_now()
+    (log_dir / "orders_ssl_access.log").write_text(
+        f'203.0.113.88 - - [{acc_dt}] "GET /wp-login.php HTTP/1.1" 404 312 "-" "Scanner/1.0"\n',
+        encoding="utf-8",
+    )
+
+    def fake_dns(host, server, timeout):
+        if host == "orders.platteclovepork.com":
+            return {"status": "public", "records": ["93.184.216.34"], "cnames": [], "dns_server": server}
+        return {"status": "nxdomain", "records": [], "cnames": [], "dns_server": server}
+
+    payload = {
+        "app": "fail2ban",
+        "category": "fail2ban",
+        "action": "ban",
+        "jail": "apache-noscript",
+        "ip": "203.0.113.88",
+        "host": "localhost",
+        "failures": 5,
+    }
+    _, msg, _, details = await enrich_and_format_ban_webhook(
+        payload,
+        local_log_enrichment=True,
+        rdns_lookup=False,
+        sites_dir=str(sites_dir),
+        apache_log_dir=str(log_dir),
+        auth_log_path=str(tmp_path / "missing_auth.log"),
+        dns_lookup_fn=fake_dns,
+    )
+    assert "orders.platteclovepork.com" in details["vhosts"]
+    assert details["internal_only_targeted"] is False
+    assert "Internal-only vhost targeted!" not in msg
+
+    # Webhook-supplied domain with NXDOMAIN on 1.1.1.1 IS flagged as internal-only
+    payload_int = {
+        "app": "fail2ban",
+        "category": "fail2ban",
+        "action": "ban",
+        "jail": "apache-auth",
+        "ip": "203.0.113.89",
+        "host": "web1",
+        "vhosts": ["secret-nas.platteclovepork.com"],
+        "failures": 5,
+    }
+    _, msg_int, _, details_int = await enrich_and_format_ban_webhook(
+        payload_int,
+        local_log_enrichment=False,
+        rdns_lookup=False,
+        sites_dir=str(sites_dir),
+        apache_log_dir=str(log_dir),
+        auth_log_path=str(tmp_path / "missing_auth.log"),
+        dns_lookup_fn=fake_dns,
+    )
+    assert details_int["internal_only_targeted"] is True
+    assert "Internal-only vhost targeted!" in msg_int
